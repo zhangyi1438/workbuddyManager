@@ -91,14 +91,19 @@ jobs:
       - name: Prepare APK & SHA-256 checksum
         run: |
           BUILD_TYPE="${{ github.event.inputs.build_type || 'release' }}"
+          VER_SUFFIX=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER_SUFFIX="-${GITHUB_REF_NAME}"
+          fi
           mkdir -p build-output
           if [ "$BUILD_TYPE" = "debug" ]; then
-            cp android/app/build/outputs/apk/debug/app-debug.apk build-output/WorkBuddyManager-debug.apk
-            (cd build-output && sha256sum WorkBuddyManager-debug.apk > WorkBuddyManager-debug.apk.sha256)
+            APK_NAME="WorkBuddyManager${VER_SUFFIX}-debug.apk"
+            cp android/app/build/outputs/apk/debug/app-debug.apk "build-output/${APK_NAME}"
           else
-            cp android/app/build/outputs/apk/release/app-release.apk build-output/WorkBuddyManager.apk
-            (cd build-output && sha256sum WorkBuddyManager.apk > WorkBuddyManager.apk.sha256)
+            APK_NAME="WorkBuddyManager${VER_SUFFIX}.apk"
+            cp android/app/build/outputs/apk/release/app-release.apk "build-output/${APK_NAME}"
           fi
+          (cd build-output && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
           ls -lh build-output/
 
       - name: Upload APK Artifact
