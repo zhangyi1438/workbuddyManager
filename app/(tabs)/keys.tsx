@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   RefreshControl,
   ScrollView,
@@ -12,7 +13,7 @@ import {
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { Ionicons } from '@expo/vector-icons';
-import { keyApi, upstreamsApi } from '@/api/client';
+import { keyApi, modelApi, upstreamsApi } from '@/api/client';
 import { useApp } from '@/context/AppContext';
 import {
   Badge,
@@ -24,16 +25,29 @@ import {
   SegmentedControl,
   SheetModal,
 } from '@/components/ui';
-import type { ApiKey, UpstreamEndpoint } from '@/types/api';
+import type { ApiKey, CatalogModel, UpstreamEndpoint } from '@/types/api';
 import { formatCredits, formatDateTime, formatRelativeTime, formatTokens } from '@/utils/format';
+import {
+  DEFAULT_GATEWAY_PORT,
+  detectDeviceLocalIp,
+  getSavedGatewayPort,
+  resolveEndpointInfo,
+  saveGatewayPort,
+} from '@/utils/network';
 
 export default function KeysScreen() {
-  const { colors, realm, showToast } = useApp();
+  const { colors, realm, activeProfile, showToast } = useApp();
   const [refreshing, setRefreshing] = useState(false);
   const [keys, setKeys] = useState<ApiKey[]>([]);
   const [upstreams, setUpstreams] = useState<UpstreamEndpoint[]>([]);
   const [tab, setTab] = useState<'manual' | 'packet'>('manual');
   const [search, setSearch] = useState('');
+
+  // Device Local IP & Port state
+  const [localIp, setLocalIp] = useState('获取中...');
+  const [localPort, setLocalPort] = useState<number>(DEFAULT_GATEWAY_PORT);
+  const [portModalOpen, setPortModalOpen] = useState(false);
+  const [portDraft, setPortDraft] = useState(String(DEFAULT_GATEWAY_PORT));
 
   // Create / Edit modal state
   const [modalVisible, setModalVisible] = useState(false);
@@ -47,11 +61,23 @@ export default function KeysScreen() {
   const [maxIps, setMaxIps] = useState('0');
   const [ttlDays, setTtlDays] = useState('');
   const [ipAllowlist, setIpAllowlist] = useState('');
-  const [modelsText, setModelsText] = useState('');
+  const [selectedModels, setSelectedModels] = useState<string[]>([]);
+  const [customModelsText, setCustomModelsText] = useState('');
+  const [availableModels, setAvailableModels] = useState<CatalogModel[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsSourceLabel, setModelsSourceLabel] = useState('');
+  const [modelFilter, setModelFilter] = useState('');
   const [saving, setSaving] = useState(false);
 
   // Plaintext reveal modal
   const [revealed, setRevealed] = useState<{ title: string; key: string } | null>(null);
+
+  const loadNetwork = useCallback(async () => {
+    const [ip, port] = await Promise.all([detectDeviceLocalIp(), getSavedGatewayPort()]);
+    setLocalIp(ip);
+    setLocalPort(port);
+    setPortDraft(String(port));
+  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -68,13 +94,56 @@ export default function KeysScreen() {
 
   useEffect(() => {
     load();
-  }, [load]);
+    loadNetwork();
+  }, [load, loadNetwork]);
+
+  // Auto-fetch available models when Create/Edit modal is open or realm changes
+  const fetchAvailableModels = useCallback(
+    async (targetRealm: 'cn' | 'global' | '', force = false) => {
+      setModelsLoading(true);
+      try {
+        if (targetRealm === '') {
+          const [cnCat, glCat] = await Promise.all([
+            modelApi.catalog('cn', force).catch(() => null),
+            modelApi.catalog('global', force).catch(() => null),
+          ]);
+          const map = new Map<string, CatalogModel>();
+          for (const m of [...(cnCat?.models || []), ...(glCat?.models || [])]) {
+            if (!map.has(m.id)) map.set(m.id, m);
+          }
+          setAvailableModels(Array.from(map.values()));
+          setModelsSourceLabel(`已自动获取 ${map.size} 个可用模型（国内 + 国际）`);
+        } else {
+          const cat = await modelApi.catalog(targetRealm, force);
+          setAvailableModels(cat.models || []);
+          setModelsSourceLabel(`${cat.source_label} · 共 ${cat.models?.length ?? 0} 个模型`);
+        }
+      } catch (e: unknown) {
+        setAvailableModels([]);
+        setModelsSourceLabel(e instanceof Error ? e.message : '获取模型列表失败');
+      } finally {
+        setModelsLoading(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (modalVisible) {
+      fetchAvailableModels(keyRealm, false);
+    }
+  }, [modalVisible, keyRealm, fetchAvailableModels]);
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await load();
+    await Promise.all([load(), loadNetwork()]);
     setRefreshing(false);
   };
+
+  const endpoint = useMemo(
+    () => resolveEndpointInfo(localIp, localPort, activeProfile),
+    [localIp, localPort, activeProfile],
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -93,6 +162,23 @@ export default function KeysScreen() {
     });
   }, [keys, tab, search]);
 
+  const filteredAvailableModels = useMemo(() => {
+    const q = modelFilter.trim().toLowerCase();
+    if (!q) return availableModels;
+    return availableModels.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        (m.name || '').toLowerCase().includes(q) ||
+        (m.series || '').toLowerCase().includes(q),
+    );
+  }, [availableModels, modelFilter]);
+
+  const toggleModel = (modelId: string) => {
+    setSelectedModels((prev) =>
+      prev.includes(modelId) ? prev.filter((id) => id !== modelId) : [...prev, modelId],
+    );
+  };
+
   const openCreate = () => {
     setEditing(null);
     setName('');
@@ -104,7 +190,9 @@ export default function KeysScreen() {
     setMaxIps('0');
     setTtlDays('');
     setIpAllowlist('');
-    setModelsText('');
+    setSelectedModels([]);
+    setCustomModelsText('');
+    setModelFilter('');
     setModalVisible(true);
   };
 
@@ -119,7 +207,9 @@ export default function KeysScreen() {
     setMaxIps(String(k.max_ips || 0));
     setTtlDays('');
     setIpAllowlist((k.ip_allowlist || []).join(', '));
-    setModelsText((k.models || []).join(', '));
+    setSelectedModels(k.models || []);
+    setCustomModelsText('');
+    setModelFilter('');
     setModalVisible(true);
   };
 
@@ -136,6 +226,7 @@ export default function KeysScreen() {
           .map((x) => x.trim())
           .filter(Boolean);
 
+      const finalModels = Array.from(new Set([...selectedModels, ...splitList(customModelsText)]));
       const daysNum = Number(ttlDays);
       const body: Partial<ApiKey> = {
         name: name.trim(),
@@ -146,7 +237,7 @@ export default function KeysScreen() {
         quota_credit: quotaCredit.trim() ? Number(quotaCredit) : 0,
         max_ips: Number(maxIps) || 0,
         ip_allowlist: splitList(ipAllowlist),
-        models: splitList(modelsText),
+        models: finalModels,
       };
       if (Number.isFinite(daysNum) && daysNum > 0) {
         body.expires_at = Math.floor(Date.now() / 1000) + Math.round(daysNum * 86400);
@@ -236,6 +327,60 @@ export default function KeysScreen() {
         contentContainerStyle={styles.content}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} />}
       >
+        {/* Local IP & Port Info Banner */}
+        <Card style={styles.netCard}>
+          <View style={styles.netTopRow}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Ionicons name="wifi-outline" size={16} color={colors.info} />
+              <Text style={{ color: colors.text, fontWeight: '700', fontSize: 13 }}>
+                {endpoint.isRemote ? '当前网关接入信息' : '本机 IP 与使用端口'}
+              </Text>
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              {!endpoint.isRemote && (
+                <TouchableOpacity onPress={() => setPortModalOpen(true)} style={styles.miniLink}>
+                  <Ionicons name="create-outline" size={13} color={colors.primary} />
+                  <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '600' }}>改端口</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity onPress={loadNetwork} hitSlop={8}>
+                <Ionicons name="refresh-outline" size={15} color={colors.textMuted} />
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <View style={styles.netGrid}>
+            <View style={[styles.netPill, { backgroundColor: colors.cardAlt, borderColor: colors.border }]}>
+              <Text style={{ color: colors.textMuted, fontSize: 10 }}>本机局域网 IP</Text>
+              <Text selectable style={{ color: colors.info, fontFamily: 'monospace', fontWeight: '700', fontSize: 13, marginTop: 2 }}>
+                {endpoint.localIp}
+              </Text>
+            </View>
+            <View style={[styles.netPill, { backgroundColor: colors.cardAlt, borderColor: colors.border }]}>
+              <Text style={{ color: colors.textMuted, fontSize: 10 }}>使用端口</Text>
+              <Text selectable style={{ color: colors.success, fontFamily: 'monospace', fontWeight: '700', fontSize: 13, marginTop: 2 }}>
+                {endpoint.port}
+              </Text>
+            </View>
+          </View>
+
+          <View style={[styles.urlRow, { backgroundColor: colors.inputBg, borderColor: colors.border }]}>
+            <Text selectable numberOfLines={1} style={{ color: colors.textSecondary, fontFamily: 'monospace', fontSize: 11, flex: 1 }}>
+              {endpoint.baseUrlV1}
+            </Text>
+            <TouchableOpacity
+              onPress={async () => {
+                await Clipboard.setStringAsync(endpoint.baseUrlV1);
+                showToast(`已复制接口地址：${endpoint.baseUrlV1}`, 'success');
+              }}
+              style={[styles.copyChip, { backgroundColor: colors.primarySoft }]}
+            >
+              <Ionicons name="copy-outline" size={12} color={colors.primary} />
+              <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '700' }}>复制</Text>
+            </TouchableOpacity>
+          </View>
+        </Card>
+
         <View style={styles.topRow}>
           <SegmentedControl
             value={tab}
@@ -264,7 +409,7 @@ export default function KeysScreen() {
           <EmptyBox
             icon="key-outline"
             title="暂无 API 密钥"
-            subtitle="创建一把密钥分发给 Claude Code / Cursor / OpenAI SDK"
+            subtitle="点击下方创建密钥，可自动获取可用模型并点击勾选"
             action={<Button title="创建第一把密钥" icon="add" onPress={openCreate} />}
           />
         ) : (
@@ -299,7 +444,6 @@ export default function KeysScreen() {
                   />
                 </View>
 
-                {/* Quotas */}
                 <View style={{ gap: 8, marginTop: 10 }}>
                   <View>
                     <View style={styles.quotaRow}>
@@ -320,7 +464,6 @@ export default function KeysScreen() {
                   </View>
                 </View>
 
-                {/* Whitelists & Limits */}
                 <View style={styles.tagRow}>
                   {k.daily_quota > 0 && (
                     <Badge small label={`日限 ${formatTokens(k.daily_used_tokens)}/${formatTokens(k.daily_quota)}`} tone="info" />
@@ -328,14 +471,14 @@ export default function KeysScreen() {
                   {k.max_ips > 0 && <Badge small label={`最多 ${k.max_ips} IP`} tone="warning" />}
                   {k.ip_allowlist.length > 0 && <Badge small label={`IP白名单 ${k.ip_allowlist.length}`} tone="muted" />}
                   {k.models.length > 0 ? (
-                    <Badge small label={`限定 ${k.models.length} 模型`} tone="purple" />
+                    k.models.slice(0, 3).map((m) => <Badge key={m} small label={m} tone="purple" />)
                   ) : (
                     <Badge small label="全部模型" tone="muted" />
                   )}
+                  {k.models.length > 3 && <Badge small label={`+${k.models.length - 3}`} tone="purple" />}
                   {k.expires_at && <Badge small label={`到期 ${formatDateTime(k.expires_at).slice(0, 10)}`} tone="muted" />}
                 </View>
 
-                {/* Actions */}
                 <View style={[styles.keyActions, { borderTopColor: colors.border }]}>
                   <TouchableOpacity style={styles.keyActionBtn} onPress={() => handleReveal(k)}>
                     <Ionicons name="eye-outline" size={15} color={colors.primary} />
@@ -360,7 +503,7 @@ export default function KeysScreen() {
         )}
       </ScrollView>
 
-      {/* Create / Edit Sheet */}
+      {/* Create / Edit Sheet with Auto-Fetched Clickable Model Picker */}
       <SheetModal
         visible={modalVisible}
         onClose={() => setModalVisible(false)}
@@ -378,6 +521,136 @@ export default function KeysScreen() {
             { value: '', label: '不限制' },
           ]}
           style={{ marginBottom: 12 }}
+        />
+
+        {/* Interactive Auto-Fetched Model Picker */}
+        <View style={[styles.modelPickerBox, { backgroundColor: colors.cardAlt, borderColor: colors.border }]}>
+          <View style={styles.modelPickerHeader}>
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: colors.text, fontSize: 13, fontWeight: '700' }}>
+                点击选用可用模型 {selectedModels.length > 0 ? `(已选 ${selectedModels.length})` : '(留空=不限)'}
+              </Text>
+              <Text style={{ color: colors.textMuted, fontSize: 10, marginTop: 2 }} numberOfLines={1}>
+                {modelsLoading ? '正在自动获取可用模型目录...' : modelsSourceLabel || '点击模型标签即可勾选/取消'}
+              </Text>
+            </View>
+            <View style={{ flexDirection: 'row', gap: 6 }}>
+              <TouchableOpacity
+                onPress={() => fetchAvailableModels(keyRealm, true)}
+                style={[styles.tinyBtn, { backgroundColor: colors.infoSoft }]}
+              >
+                <Ionicons name="refresh" size={12} color={colors.info} />
+              </TouchableOpacity>
+              {availableModels.length > 0 && (
+                <TouchableOpacity
+                  onPress={() => setSelectedModels(availableModels.map((m) => m.id))}
+                  style={[styles.tinyBtn, { backgroundColor: colors.primarySoft }]}
+                >
+                  <Text style={{ color: colors.primary, fontSize: 10, fontWeight: '700' }}>全选</Text>
+                </TouchableOpacity>
+              )}
+              {selectedModels.length > 0 && (
+                <TouchableOpacity
+                  onPress={() => setSelectedModels([])}
+                  style={[styles.tinyBtn, { backgroundColor: colors.dangerSoft }]}
+                >
+                  <Text style={{ color: colors.danger, fontSize: 10, fontWeight: '700' }}>清空</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          </View>
+
+          {availableModels.length > 6 && (
+            <View style={[styles.miniSearch, { backgroundColor: colors.inputBg, borderColor: colors.border }]}>
+              <Ionicons name="search" size={13} color={colors.textMuted} />
+              <TextInput
+                value={modelFilter}
+                onChangeText={setModelFilter}
+                placeholder="筛选模型..."
+                placeholderTextColor={colors.textMuted}
+                style={{ flex: 1, color: colors.text, fontSize: 12, paddingVertical: 4 }}
+              />
+            </View>
+          )}
+
+          {modelsLoading ? (
+            <View style={{ paddingVertical: 18, alignItems: 'center' }}>
+              <ActivityIndicator size="small" color={colors.primary} />
+            </View>
+          ) : filteredAvailableModels.length === 0 ? (
+            <Text style={{ color: colors.textMuted, fontSize: 12, paddingVertical: 10, textAlign: 'center' }}>
+              暂无可选模型，请先在账号池添加账号或下方手动输入
+            </Text>
+          ) : (
+            <View style={styles.modelChipsWrap}>
+              {filteredAvailableModels.map((m) => {
+                const picked = selectedModels.includes(m.id);
+                return (
+                  <TouchableOpacity
+                    key={m.id}
+                    activeOpacity={0.75}
+                    onPress={() => toggleModel(m.id)}
+                    style={[
+                      styles.modelChip,
+                      {
+                        backgroundColor: picked ? colors.primary : colors.card,
+                        borderColor: picked ? colors.primary : colors.borderStrong,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name={picked ? 'checkmark-circle' : 'ellipse-outline'}
+                      size={14}
+                      color={picked ? '#FFFFFF' : colors.textMuted}
+                    />
+                    <Text
+                      style={{
+                        color: picked ? '#FFFFFF' : colors.text,
+                        fontSize: 12,
+                        fontWeight: picked ? '700' : '500',
+                      }}
+                    >
+                      {m.id}
+                    </Text>
+                    {!!m.credits && (
+                      <Text style={{ color: picked ? 'rgba(255,255,255,0.8)' : colors.warning, fontSize: 10 }}>
+                        {m.credits}
+                      </Text>
+                    )}
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          )}
+
+          {/* Selected custom models not in fetched catalog */}
+          {selectedModels.filter((id) => !availableModels.some((m) => m.id === id)).length > 0 && (
+            <View style={{ marginTop: 8 }}>
+              <Text style={{ color: colors.textMuted, fontSize: 10, marginBottom: 4 }}>已选自定义模型（点击移除）：</Text>
+              <View style={styles.modelChipsWrap}>
+                {selectedModels
+                  .filter((id) => !availableModels.some((m) => m.id === id))
+                  .map((id) => (
+                    <TouchableOpacity
+                      key={id}
+                      onPress={() => toggleModel(id)}
+                      style={[styles.modelChip, { backgroundColor: colors.purple, borderColor: colors.purple }]}
+                    >
+                      <Ionicons name="close-circle" size={14} color="#FFFFFF" />
+                      <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '700' }}>{id}</Text>
+                    </TouchableOpacity>
+                  ))}
+              </View>
+            </View>
+          )}
+        </View>
+
+        <InputField
+          label="补充自定义/别名模型（可选，逗号分隔）"
+          value={customModelsText}
+          onChangeText={setCustomModelsText}
+          placeholder="例如 gpt-4o, claude-3-5-sonnet"
+          autoCapitalize="none"
         />
 
         {upstreams.length > 1 && (
@@ -466,37 +739,80 @@ export default function KeysScreen() {
           autoCapitalize="none"
         />
 
-        <InputField
-          label="模型白名单（逗号分隔，留空不限）"
-          value={modelsText}
-          onChangeText={setModelsText}
-          placeholder="例如 claude-4-sonnet, deepseek-v3.2"
-          autoCapitalize="none"
-        />
-
         <Button title={editing ? '保存修改' : '创建密钥'} loading={saving} onPress={handleSave} icon="checkmark" />
       </SheetModal>
 
-      {/* Plaintext Reveal Modal */}
-      <SheetModal visible={revealed !== null} onClose={() => setRevealed(null)} title={revealed?.title || '密钥明文'}>
+      {/* Edit Local Port Modal */}
+      <SheetModal visible={portModalOpen} onClose={() => setPortModalOpen(false)} title="修改本机网关使用端口">
+        <InputField
+          label="端口号 (1 - 65535)"
+          value={portDraft}
+          onChangeText={setPortDraft}
+          keyboardType="number-pad"
+          placeholder="7864"
+          hint="默认端口为 WorkBuddy Manager 标准端口 7864"
+        />
+        <Button
+          title="保存端口"
+          icon="checkmark"
+          onPress={async () => {
+            const p = Number(portDraft);
+            if (!Number.isInteger(p) || p < 1 || p > 65535) {
+              showToast('请输入 1-65535 之间的有效端口号', 'warning');
+              return;
+            }
+            const saved = await saveGatewayPort(p);
+            setLocalPort(saved);
+            setPortModalOpen(false);
+            showToast(`已更新使用端口为 ${saved}`, 'success');
+          }}
+        />
+      </SheetModal>
+
+      {/* Plaintext Reveal Modal with Local IP / Port / Base URL */}
+      <SheetModal visible={revealed !== null} onClose={() => setRevealed(null)} title={revealed?.title || '密钥明文与接入信息'}>
         {revealed && (
-          <View>
-            <Card style={{ backgroundColor: colors.inputBg, marginBottom: 14 }}>
+          <View style={{ gap: 10 }}>
+            <Card style={{ backgroundColor: colors.cardAlt }}>
+              <Text style={{ color: colors.textMuted, fontSize: 11 }}>本机 IP / 端口</Text>
+              <Text selectable style={{ color: colors.info, fontFamily: 'monospace', fontWeight: '700', fontSize: 13, marginTop: 3 }}>
+                IP: {endpoint.localIp} · 端口: {endpoint.port}
+              </Text>
+              <Text style={{ color: colors.textMuted, fontSize: 11, marginTop: 8 }}>OpenAI 兼容接口地址 (Base URL)</Text>
+              <Text selectable style={{ color: colors.text, fontFamily: 'monospace', fontSize: 12, marginTop: 3 }}>
+                {endpoint.baseUrlV1}
+              </Text>
+            </Card>
+
+            <Card style={{ backgroundColor: colors.inputBg }}>
+              <Text style={{ color: colors.textMuted, fontSize: 11, marginBottom: 4 }}>API Key 明文</Text>
               <Text selectable style={{ color: colors.success, fontFamily: 'monospace', fontSize: 13 }}>
                 {revealed.key}
               </Text>
             </Card>
-            <Text style={{ color: colors.textMuted, fontSize: 12, marginBottom: 14 }}>
-              网关调用地址为你的服务器地址拼接 `/v1`，请求头使用 `Authorization: Bearer &lt;密钥&gt;`。
-            </Text>
-            <Button
-              title="一键复制明文密钥"
-              icon="copy-outline"
-              onPress={async () => {
-                await Clipboard.setStringAsync(revealed.key);
-                showToast('已复制密钥到剪贴板', 'success');
-              }}
-            />
+
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <Button
+                title="复制接口地址"
+                variant="soft"
+                tone="info"
+                icon="link-outline"
+                style={{ flex: 1 }}
+                onPress={async () => {
+                  await Clipboard.setStringAsync(endpoint.baseUrlV1);
+                  showToast('已复制 Base URL', 'success');
+                }}
+              />
+              <Button
+                title="复制明文密钥"
+                icon="copy-outline"
+                style={{ flex: 1 }}
+                onPress={async () => {
+                  await Clipboard.setStringAsync(revealed.key);
+                  showToast('已复制密钥到剪贴板', 'success');
+                }}
+              />
+            </View>
           </View>
         )}
       </SheetModal>
@@ -506,6 +822,22 @@ export default function KeysScreen() {
 
 const styles = StyleSheet.create({
   content: { padding: 14, paddingBottom: 32 },
+  netCard: { marginBottom: 12, padding: 12 },
+  netTopRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
+  miniLink: { flexDirection: 'row', alignItems: 'center', gap: 3 },
+  netGrid: { flexDirection: 'row', gap: 8, marginBottom: 8 },
+  netPill: { flex: 1, borderRadius: 10, borderWidth: 1, paddingHorizontal: 10, paddingVertical: 8 },
+  urlRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingLeft: 10,
+    paddingRight: 6,
+    paddingVertical: 6,
+  },
+  copyChip: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8 },
   topRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 10 },
   searchBox: {
     flexDirection: 'row',
@@ -534,4 +866,26 @@ const styles = StyleSheet.create({
   keyActionText: { fontSize: 12, fontWeight: '600' },
   lbl: { fontSize: 12, fontWeight: '600', marginBottom: 6 },
   chip: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999, borderWidth: 1 },
+  modelPickerBox: { borderRadius: 14, borderWidth: 1, padding: 12, marginBottom: 12 },
+  modelPickerHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 },
+  tinyBtn: { paddingHorizontal: 8, paddingVertical: 5, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  miniSearch: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderRadius: 9,
+    borderWidth: 1,
+    paddingHorizontal: 9,
+    marginBottom: 8,
+  },
+  modelChipsWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
+  modelChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
 });

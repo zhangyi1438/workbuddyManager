@@ -8,6 +8,12 @@ import { MiniBarChart, Sparkline } from '@/components/Charts';
 import { Badge, Button, Card, ProgressBar, SectionTitle, StatTile } from '@/components/ui';
 import type { Account, AccountRiskEvent, StatsRealtime, StatsSummary, UpstreamStatus, UsagePoint } from '@/types/api';
 import { formatCredits, formatDuration, formatMoney, formatNumber, formatTokens } from '@/utils/format';
+import {
+  DEFAULT_GATEWAY_PORT,
+  detectDeviceLocalIp,
+  getSavedGatewayPort,
+  resolveEndpointInfo,
+} from '@/utils/network';
 
 export default function DashboardScreen() {
   const { colors, realm, activeProfile, enterDemoMode, showToast } = useApp();
@@ -20,6 +26,8 @@ export default function DashboardScreen() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [risks, setRisks] = useState<AccountRiskEvent[]>([]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [localIp, setLocalIp] = useState('获取中...');
+  const [localPort, setLocalPort] = useState<number>(DEFAULT_GATEWAY_PORT);
 
   const load = useCallback(async () => {
     try {
@@ -37,6 +45,9 @@ export default function DashboardScreen() {
       setDaily(dy || []);
       if (accs) setAccounts(accs.accounts.filter((a) => (a.realm ?? 'cn') === realm));
       setRisks(rsk.items || []);
+      const [ip, port] = await Promise.all([detectDeviceLocalIp(), getSavedGatewayPort()]);
+      setLocalIp(ip);
+      setLocalPort(port);
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : '加载仪表盘失败', 'danger');
     }
@@ -186,6 +197,16 @@ export default function DashboardScreen() {
             ratio={pool.total > 0 ? pool.healthy / pool.total : 0}
             tone={pool.healthy === 0 ? 'danger' : pool.cooling > 0 ? 'warning' : 'success'}
           />
+        </View>
+
+        <View style={[styles.netFooter, { borderTopColor: colors.border }]}>
+          <Ionicons name="wifi-outline" size={14} color={colors.info} />
+          <Text style={{ color: colors.textSecondary, fontSize: 11, fontFamily: 'monospace', flex: 1 }} numberOfLines={1}>
+            本机 IP: {resolveEndpointInfo(localIp, localPort, activeProfile).localIp} · 端口: {resolveEndpointInfo(localIp, localPort, activeProfile).port}
+          </Text>
+          <TouchableOpacity onPress={() => router.push('/(tabs)/keys')}>
+            <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '600' }}>密钥接入 →</Text>
+          </TouchableOpacity>
         </View>
       </Card>
 
@@ -403,6 +424,14 @@ const styles = StyleSheet.create({
   liveDiv: { width: 1, height: 28 },
   poolMetaRow: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
   poolMetaText: { fontSize: 11, fontWeight: '500' },
+  netFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: 1,
+  },
   riskCard: { marginBottom: 14 },
   riskTitle: { fontSize: 14, fontWeight: '700' },
   riskRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingTop: 10, marginTop: 8, borderTopWidth: 1 },
