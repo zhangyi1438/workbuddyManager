@@ -34,9 +34,20 @@ import {
   resolveEndpointInfo,
   saveGatewayPort,
 } from '@/utils/network';
+import { probeLocalGateway } from '@/engine/localGateway';
 
 export default function KeysScreen() {
-  const { colors, realm, activeProfile, showToast } = useApp();
+  const {
+    colors,
+    realm,
+    activeProfile,
+    showToast,
+    gateway,
+    gatewayBusy,
+    startGateway,
+    stopGateway,
+    refreshGatewayStatus,
+  } = useApp();
   const [refreshing, setRefreshing] = useState(false);
   const [keys, setKeys] = useState<ApiKey[]>([]);
   const [upstreams, setUpstreams] = useState<UpstreamEndpoint[]>([]);
@@ -48,6 +59,8 @@ export default function KeysScreen() {
   const [localPort, setLocalPort] = useState<number>(DEFAULT_GATEWAY_PORT);
   const [portModalOpen, setPortModalOpen] = useState(false);
   const [portDraft, setPortDraft] = useState(String(DEFAULT_GATEWAY_PORT));
+  const [probing, setProbing] = useState(false);
+  const [probeMsg, setProbeMsg] = useState<string | null>(null);
 
   // Create / Edit modal state
   const [modalVisible, setModalVisible] = useState(false);
@@ -73,11 +86,43 @@ export default function KeysScreen() {
   const [revealed, setRevealed] = useState<{ title: string; key: string } | null>(null);
 
   const loadNetwork = useCallback(async () => {
-    const [ip, port] = await Promise.all([detectDeviceLocalIp(), getSavedGatewayPort()]);
+    const [ip, port] = await Promise.all([detectDeviceLocalIp(), getSavedGatewayPort(), refreshGatewayStatus()]);
     setLocalIp(ip);
     setLocalPort(port);
     setPortDraft(String(port));
-  }, []);
+  }, [refreshGatewayStatus]);
+
+  const handleToggleGateway = async (next: boolean) => {
+    if (!gateway.supported) {
+      showToast('当前环境不含本地网关原生模块，请安装 Android 新版 APK', 'warning');
+      return;
+    }
+    if (next) {
+      const st = await startGateway(localPort);
+      if (st.running) {
+        showToast(`手机本地 HTTP 网关已启动：0.0.0.0:${st.port}`, 'success');
+      } else {
+        showToast(st.error || '本地网关启动失败，请更换端口重试', 'danger');
+      }
+    } else {
+      await stopGateway();
+      showToast('手机本地 HTTP 网关已停止', 'info');
+    }
+  };
+
+  const handleProbeGateway = async () => {
+    setProbing(true);
+    setProbeMsg(null);
+    try {
+      const targetPort = gateway.running ? gateway.port : localPort;
+      const res = await probeLocalGateway('127.0.0.1', targetPort);
+      setProbeMsg(res.ok ? `自测通过：${res.detail}` : `无法访问：${res.detail}`);
+      showToast(res.ok ? `连通性正常 (${res.latencyMs}ms)` : `端口 ${targetPort} 暂不可达`, res.ok ? 'success' : 'danger');
+      await refreshGatewayStatus();
+    } finally {
+      setProbing(false);
+    }
+  };
 
   const load = useCallback(async () => {
     try {
@@ -327,27 +372,70 @@ export default function KeysScreen() {
         contentContainerStyle={styles.content}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} />}
       >
-        {/* Local IP & Port Info Banner */}
+        {/* Local IP & Port Info Banner + Built-in HTTP Gateway Controls */}
         <Card style={styles.netCard}>
           <View style={styles.netTopRow}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <Ionicons name="wifi-outline" size={16} color={colors.info} />
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+              <Ionicons
+                name={endpoint.isRemote ? 'cloud-outline' : gateway.running ? 'radio-outline' : 'wifi-outline'}
+                size={16}
+                color={endpoint.isRemote ? colors.info : gateway.running ? colors.success : colors.textMuted}
+              />
               <Text style={{ color: colors.text, fontWeight: '700', fontSize: 13 }}>
-                {endpoint.isRemote ? '当前网关接入信息' : '本机 IP 与使用端口'}
+                {endpoint.isRemote ? '当前网关接入信息' : '手机本地 HTTP 网关'}
               </Text>
+              {!endpoint.isRemote && (
+                <Badge
+                  label={
+                    !gateway.supported
+                      ? '仅 APK 支持'
+                      : gateway.running
+                        ? `监听中 :${gateway.port}`
+                        : gateway.error
+                          ? '启动失败'
+                          : '已停止'
+                  }
+                  tone={
+                    !gateway.supported
+                      ? 'warning'
+                      : gateway.running
+                        ? 'success'
+                        : gateway.error
+                          ? 'danger'
+                          : 'muted'
+                  }
+                />
+              )}
             </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               {!endpoint.isRemote && (
-                <TouchableOpacity onPress={() => setPortModalOpen(true)} style={styles.miniLink}>
-                  <Ionicons name="create-outline" size={13} color={colors.primary} />
-                  <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '600' }}>改端口</Text>
-                </TouchableOpacity>
+                <>
+                  <TouchableOpacity onPress={() => setPortModalOpen(true)} style={styles.miniLink}>
+                    <Ionicons name="create-outline" size={13} color={colors.primary} />
+                    <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '600' }}>改端口</Text>
+                  </TouchableOpacity>
+                  <Switch
+                    value={gateway.running}
+                    disabled={gatewayBusy || !gateway.supported}
+                    onValueChange={handleToggleGateway}
+                    trackColor={{ false: colors.border, true: colors.success }}
+                    thumbColor="#fff"
+                  />
+                </>
               )}
               <TouchableOpacity onPress={loadNetwork} hitSlop={8}>
                 <Ionicons name="refresh-outline" size={15} color={colors.textMuted} />
               </TouchableOpacity>
             </View>
           </View>
+
+          {!endpoint.isRemote && gateway.error && (
+            <View style={[styles.gwAlert, { backgroundColor: colors.dangerSoft, borderColor: colors.danger }]}>
+              <Text style={{ color: colors.danger, fontSize: 11, lineHeight: 16 }}>
+                启动异常：{gateway.error}（建议点击右上角「改端口」换一个 1024-65535 端口）
+              </Text>
+            </View>
+          )}
 
           <View style={styles.netGrid}>
             <View style={[styles.netPill, { backgroundColor: colors.cardAlt, borderColor: colors.border }]}>
@@ -357,28 +445,82 @@ export default function KeysScreen() {
               </Text>
             </View>
             <View style={[styles.netPill, { backgroundColor: colors.cardAlt, borderColor: colors.border }]}>
-              <Text style={{ color: colors.textMuted, fontSize: 10 }}>使用端口</Text>
+              <Text style={{ color: colors.textMuted, fontSize: 10 }}>
+                {!endpoint.isRemote && gateway.running ? `监听端口 · 已处理 ${gateway.totalRequests} 次` : '使用端口'}
+              </Text>
               <Text selectable style={{ color: colors.success, fontFamily: 'monospace', fontWeight: '700', fontSize: 13, marginTop: 2 }}>
                 {endpoint.port}
               </Text>
             </View>
           </View>
 
-          <View style={[styles.urlRow, { backgroundColor: colors.inputBg, borderColor: colors.border }]}>
-            <Text selectable numberOfLines={1} style={{ color: colors.textSecondary, fontFamily: 'monospace', fontSize: 11, flex: 1 }}>
-              {endpoint.baseUrlV1}
-            </Text>
-            <TouchableOpacity
-              onPress={async () => {
-                await Clipboard.setStringAsync(endpoint.baseUrlV1);
-                showToast(`已复制接口地址：${endpoint.baseUrlV1}`, 'success');
-              }}
-              style={[styles.copyChip, { backgroundColor: colors.primarySoft }]}
-            >
-              <Ionicons name="copy-outline" size={12} color={colors.primary} />
-              <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '700' }}>复制</Text>
-            </TouchableOpacity>
+          {!endpoint.isRemote && (
+            <View style={{ marginBottom: 6 }}>
+              <Text style={{ color: colors.textMuted, fontSize: 10, marginBottom: 4 }}>
+                同手机客户端地址（推荐 ChatBox / Cherry Studio 等填此地址，切网不失效）
+              </Text>
+              <View style={[styles.urlRow, { backgroundColor: colors.inputBg, borderColor: colors.border }]}>
+                <Text selectable numberOfLines={1} style={{ color: colors.text, fontFamily: 'monospace', fontSize: 11, flex: 1 }}>
+                  {endpoint.loopbackUrlV1}
+                </Text>
+                <TouchableOpacity
+                  onPress={async () => {
+                    await Clipboard.setStringAsync(endpoint.loopbackUrlV1);
+                    showToast(`已复制本机地址：${endpoint.loopbackUrlV1}`, 'success');
+                  }}
+                  style={[styles.copyChip, { backgroundColor: colors.primarySoft }]}
+                >
+                  <Ionicons name="copy-outline" size={12} color={colors.primary} />
+                  <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '700' }}>复制</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+
+          <View>
+            {!endpoint.isRemote && (
+              <Text style={{ color: colors.textMuted, fontSize: 10, marginBottom: 4 }}>
+                局域网共享地址（同 Wi-Fi 其他手机/电脑访问）
+              </Text>
+            )}
+            <View style={[styles.urlRow, { backgroundColor: colors.inputBg, borderColor: colors.border }]}>
+              <Text selectable numberOfLines={1} style={{ color: colors.textSecondary, fontFamily: 'monospace', fontSize: 11, flex: 1 }}>
+                {endpoint.baseUrlV1}
+              </Text>
+              <TouchableOpacity
+                onPress={async () => {
+                  await Clipboard.setStringAsync(endpoint.baseUrlV1);
+                  showToast(`已复制接口地址：${endpoint.baseUrlV1}`, 'success');
+                }}
+                style={[styles.copyChip, { backgroundColor: colors.primarySoft }]}
+              >
+                <Ionicons name="copy-outline" size={12} color={colors.primary} />
+                <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '700' }}>复制</Text>
+              </TouchableOpacity>
+            </View>
           </View>
+
+          {!endpoint.isRemote && (
+            <View style={styles.gwFooterRow}>
+              <TouchableOpacity
+                disabled={probing}
+                onPress={handleProbeGateway}
+                style={[styles.probeBtn, { backgroundColor: colors.infoSoft, borderColor: colors.border }]}
+              >
+                {probing ? (
+                  <ActivityIndicator size="small" color={colors.info} />
+                ) : (
+                  <Ionicons name="pulse-outline" size={13} color={colors.info} />
+                )}
+                <Text style={{ color: colors.info, fontSize: 11, fontWeight: '700' }}>
+                  {probing ? '检测中...' : '一键自测连通'}
+                </Text>
+              </TouchableOpacity>
+              <Text style={{ color: colors.textMuted, fontSize: 10, flex: 1 }} numberOfLines={2}>
+                {probeMsg || '请保持本 App 在后台运行（通知栏常驻保活），外部客户端即可随时调用 /v1/models 与 /v1/chat/completions'}
+              </Text>
+            </View>
+          )}
         </Card>
 
         <View style={styles.topRow}>
@@ -745,26 +887,36 @@ export default function KeysScreen() {
       {/* Edit Local Port Modal */}
       <SheetModal visible={portModalOpen} onClose={() => setPortModalOpen(false)} title="修改本机网关使用端口">
         <InputField
-          label="端口号 (1 - 65535)"
+          label="端口号 (1024 - 65535)"
           value={portDraft}
           onChangeText={setPortDraft}
           keyboardType="number-pad"
           placeholder="7864"
-          hint="默认端口为 WorkBuddy Manager 标准端口 7864"
+          hint="Android 非 Root 设备请使用 1024-65535 之间的端口（默认 7864），保存后将自动重启监听"
         />
         <Button
-          title="保存端口"
+          title="保存并重启监听"
           icon="checkmark"
+          loading={gatewayBusy}
           onPress={async () => {
             const p = Number(portDraft);
-            if (!Number.isInteger(p) || p < 1 || p > 65535) {
-              showToast('请输入 1-65535 之间的有效端口号', 'warning');
+            if (!Number.isInteger(p) || p < 1024 || p > 65535) {
+              showToast('Android 本地监听端口需在 1024-65535 之间', 'warning');
               return;
             }
             const saved = await saveGatewayPort(p);
             setLocalPort(saved);
             setPortModalOpen(false);
-            showToast(`已更新使用端口为 ${saved}`, 'success');
+            if (gateway.supported) {
+              const st = await startGateway(saved);
+              if (st.running) {
+                showToast(`本地网关已重启并监听 0.0.0.0:${st.port}`, 'success');
+              } else {
+                showToast(st.error || `端口 ${saved} 启动失败，请更换其他端口`, 'danger');
+              }
+            } else {
+              showToast(`已保存端口 ${saved}`, 'success');
+            }
           }}
         />
       </SheetModal>
@@ -778,8 +930,18 @@ export default function KeysScreen() {
               <Text selectable style={{ color: colors.info, fontFamily: 'monospace', fontWeight: '700', fontSize: 13, marginTop: 3 }}>
                 IP: {endpoint.localIp} · 端口: {endpoint.port}
               </Text>
-              <Text style={{ color: colors.textMuted, fontSize: 11, marginTop: 8 }}>OpenAI 兼容接口地址 (Base URL)</Text>
-              <Text selectable style={{ color: colors.text, fontFamily: 'monospace', fontSize: 12, marginTop: 3 }}>
+              {!endpoint.isRemote && (
+                <>
+                  <Text style={{ color: colors.textMuted, fontSize: 11, marginTop: 8 }}>同手机客户端 Base URL（推荐）</Text>
+                  <Text selectable style={{ color: colors.text, fontFamily: 'monospace', fontSize: 12, marginTop: 3 }}>
+                    {endpoint.loopbackUrlV1}
+                  </Text>
+                </>
+              )}
+              <Text style={{ color: colors.textMuted, fontSize: 11, marginTop: 8 }}>
+                {endpoint.isRemote ? 'OpenAI 兼容接口地址 (Base URL)' : '同 Wi-Fi 局域网 Base URL'}
+              </Text>
+              <Text selectable style={{ color: colors.textSecondary, fontFamily: 'monospace', fontSize: 12, marginTop: 3 }}>
                 {endpoint.baseUrlV1}
               </Text>
             </Card>
@@ -793,14 +955,15 @@ export default function KeysScreen() {
 
             <View style={{ flexDirection: 'row', gap: 10 }}>
               <Button
-                title="复制接口地址"
+                title={endpoint.isRemote ? '复制接口地址' : '复制本机地址'}
                 variant="soft"
                 tone="info"
                 icon="link-outline"
                 style={{ flex: 1 }}
                 onPress={async () => {
-                  await Clipboard.setStringAsync(endpoint.baseUrlV1);
-                  showToast('已复制 Base URL', 'success');
+                  const target = endpoint.isRemote ? endpoint.baseUrlV1 : endpoint.loopbackUrlV1;
+                  await Clipboard.setStringAsync(target);
+                  showToast(`已复制 ${target}`, 'success');
                 }}
               />
               <Button
@@ -838,6 +1001,17 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   copyChip: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8 },
+  gwAlert: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7, marginBottom: 8 },
+  gwFooterRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10 },
+  probeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 9,
+    borderWidth: 1,
+  },
   topRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 10 },
   searchBox: {
     flexDirection: 'row',

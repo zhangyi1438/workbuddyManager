@@ -16,7 +16,7 @@ import {
 } from '@/utils/network';
 
 export default function DashboardScreen() {
-  const { colors, realm, activeProfile, enterDemoMode, showToast } = useApp();
+  const { colors, realm, activeProfile, enterDemoMode, showToast, gateway, refreshGatewayStatus } = useApp();
   const router = useRouter();
   const [refreshing, setRefreshing] = useState(false);
   const [status, setStatus] = useState<UpstreamStatus | null>(null);
@@ -45,7 +45,7 @@ export default function DashboardScreen() {
       setDaily(dy || []);
       if (accs) setAccounts(accs.accounts.filter((a) => (a.realm ?? 'cn') === realm));
       setRisks(rsk.items || []);
-      const [ip, port] = await Promise.all([detectDeviceLocalIp(), getSavedGatewayPort()]);
+      const [ip, port] = await Promise.all([detectDeviceLocalIp(), getSavedGatewayPort(), refreshGatewayStatus()]);
       setLocalIp(ip);
       setLocalPort(port);
     } catch (e: unknown) {
@@ -200,12 +200,26 @@ export default function DashboardScreen() {
         </View>
 
         <View style={[styles.netFooter, { borderTopColor: colors.border }]}>
-          <Ionicons name="wifi-outline" size={14} color={colors.info} />
+          <View
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: 4,
+              backgroundColor:
+                activeProfile?.authMode === 'local'
+                  ? gateway.running
+                    ? colors.success
+                    : colors.warning
+                  : colors.info,
+            }}
+          />
           <Text style={{ color: colors.textSecondary, fontSize: 11, fontFamily: 'monospace', flex: 1 }} numberOfLines={1}>
-            本机 IP: {resolveEndpointInfo(localIp, localPort, activeProfile).localIp} · 端口: {resolveEndpointInfo(localIp, localPort, activeProfile).port}
+            {activeProfile?.authMode === 'local'
+              ? `${gateway.running ? '网关监听中' : '网关未启动'} · ${resolveEndpointInfo(localIp, localPort, activeProfile).localIp}:${gateway.running ? gateway.port : resolveEndpointInfo(localIp, localPort, activeProfile).port}`
+              : `远程网关 · ${resolveEndpointInfo(localIp, localPort, activeProfile).gatewayHost}:${resolveEndpointInfo(localIp, localPort, activeProfile).port}`}
           </Text>
           <TouchableOpacity onPress={() => router.push('/(tabs)/keys')}>
-            <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '600' }}>密钥接入 →</Text>
+            <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '600' }}>网关/密钥 →</Text>
           </TouchableOpacity>
         </View>
       </Card>

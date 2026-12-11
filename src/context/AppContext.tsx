@@ -5,6 +5,21 @@ import { darkPalette, lightPalette, type ThemePalette } from '@/theme/colors';
 import type { AuthMode, Me, Realm, ServerProfile } from '@/types/api';
 import { normalizeBaseUrl } from '@/utils/format';
 import { secureGet, secureSet, storeGetJSON, storeSetJSON } from '@/utils/storage';
+import {
+  DEFAULT_GATEWAY_PORT,
+  detectDeviceLocalIp,
+  getGatewayEnabledPref,
+  getSavedGatewayPort,
+  saveGatewayEnabledPref,
+  saveGatewayPort,
+} from '@/utils/network';
+import {
+  getLocalGatewayStatus,
+  isLocalGatewaySupported,
+  startLocalGateway,
+  stopLocalGateway,
+  type LocalGatewayState,
+} from '@/engine/localGateway';
 
 const KEY_PROFILES = 'wb_server_profiles_v1';
 const KEY_ACTIVE_ID = 'wb_active_profile_id_v1';
@@ -46,6 +61,11 @@ interface AppContextValue {
   switchProfile: (profile: ServerProfile) => Promise<boolean>;
   deleteProfile: (id: string) => Promise<void>;
   logout: () => Promise<void>;
+  gateway: LocalGatewayState;
+  gatewayBusy: boolean;
+  startGateway: (port?: number) => Promise<LocalGatewayState>;
+  stopGateway: () => Promise<LocalGatewayState>;
+  refreshGatewayStatus: () => Promise<LocalGatewayState>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -60,6 +80,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [themeMode, setThemeModeState] = useState<'dark' | 'light' | 'system'>('dark');
   const [systemScheme, setSystemScheme] = useState(Appearance.getColorScheme() ?? 'dark');
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [gatewayBusy, setGatewayBusy] = useState(false);
+  const [gateway, setGateway] = useState<LocalGatewayState>(() => ({
+    supported: isLocalGatewaySupported(),
+    running: false,
+    port: DEFAULT_GATEWAY_PORT,
+    activeConnections: 0,
+    totalRequests: 0,
+    startedAt: 0,
+    error: null,
+  }));
 
   useEffect(() => {
     const sub = Appearance.addChangeListener(({ colorScheme }) => {
@@ -312,6 +342,63 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await storeSetJSON(KEY_ACTIVE_ID, null);
   }, []);
 
+  const refreshGatewayStatus = useCallback(async (): Promise<LocalGatewayState> => {
+    const st = await getLocalGatewayStatus();
+    setGateway(st);
+    return st;
+  }, []);
+
+  const startGateway = useCallback(async (port?: number): Promise<LocalGatewayState> => {
+    setGatewayBusy(true);
+    try {
+      const targetPort = port != null ? await saveGatewayPort(port) : await getSavedGatewayPort();
+      await saveGatewayEnabledPref(true);
+      const ip = await detectDeviceLocalIp();
+      const st = await startLocalGateway(targetPort, ip);
+      setGateway(st);
+      return st;
+    } finally {
+      setGatewayBusy(false);
+    }
+  }, []);
+
+  const stopGateway = useCallback(async (): Promise<LocalGatewayState> => {
+    setGatewayBusy(true);
+    try {
+      await saveGatewayEnabledPref(false);
+      const st = await stopLocalGateway();
+      setGateway(st);
+      return st;
+    } finally {
+      setGatewayBusy(false);
+    }
+  }, []);
+
+  // Auto-start built-in local HTTP gateway when running in standalone local mode on Android APK
+  useEffect(() => {
+    if (!ready) return;
+    if (activeProfile?.authMode !== 'local') return;
+    if (!isLocalGatewaySupported()) return;
+
+    let cancelled = false;
+    (async () => {
+      const enabled = await getGatewayEnabledPref();
+      const port = await getSavedGatewayPort();
+      if (cancelled) return;
+      if (!enabled) {
+        const st = await getLocalGatewayStatus();
+        if (!cancelled) setGateway({ ...st, port });
+        return;
+      }
+      const ip = await detectDeviceLocalIp();
+      const st = await startLocalGateway(port, ip);
+      if (!cancelled) setGateway(st);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [ready, activeProfile?.authMode]);
+
   const colors = useMemo(() => {
     const resolved = themeMode === 'system' ? systemScheme : themeMode;
     return resolved === 'light' ? lightPalette : darkPalette;
@@ -338,6 +425,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       switchProfile,
       deleteProfile,
       logout,
+      gateway,
+      gatewayBusy,
+      startGateway,
+      stopGateway,
+      refreshGatewayStatus,
     }),
     [
       ready,
@@ -359,6 +451,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       switchProfile,
       deleteProfile,
       logout,
+      gateway,
+      gatewayBusy,
+      startGateway,
+      stopGateway,
+      refreshGatewayStatus,
     ],
   );
 

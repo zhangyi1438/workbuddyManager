@@ -675,69 +675,198 @@ export async function tencentFetchModels(acc: StoredAccountAuth): Promise<{ ok: 
 }
 
 /* ── 6. Direct Chat & Account Probe (SSE aggregation) ── */
+function parseSseLine(
+  rawLine: string,
+  state: {
+    content: string;
+    reasoning: string;
+    usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
+    error?: string;
+  },
+  onDelta?: (delta: { content?: string; reasoning?: string }) => void,
+) {
+  const line = rawLine.trim();
+  if (!line.startsWith('data:')) return;
+  const payload = line.slice(5).trim();
+  if (!payload || payload === '[DONE]') return;
+  try {
+    const ev = JSON.parse(payload) as Record<string, unknown>;
+    if (ev.error) {
+      const errObj = ev.error as { message?: string; msg?: string; code?: string | number };
+      state.error = errObj.message || errObj.msg || JSON.stringify(ev.error);
+      return;
+    }
+    if (ev.code !== undefined && ev.code !== 0 && ev.code !== 200) {
+      state.error = `code=${ev.code} ${String(ev.msg || '')}`;
+      return;
+    }
+    const choices = Array.isArray(ev.choices) ? ev.choices : [];
+    for (const ch of choices) {
+      const delta = (ch.delta || ch.message || {}) as Record<string, unknown>;
+      const dc = typeof delta.content === 'string' ? delta.content : undefined;
+      const dr = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : undefined;
+      if (dc) state.content += dc;
+      if (dr) state.reasoning += dr;
+      if ((dc || dr) && onDelta) {
+        onDelta({ content: dc, reasoning: dr });
+      }
+    }
+    if (ev.usage && typeof ev.usage === 'object') {
+      const u = ev.usage as Record<string, unknown>;
+      if (typeof u.prompt_tokens === 'number') state.usage.prompt_tokens = u.prompt_tokens;
+      if (typeof u.completion_tokens === 'number') state.usage.completion_tokens = u.completion_tokens;
+      if (typeof u.credit === 'number') state.usage.credit = u.credit;
+      const details = u.prompt_tokens_details as { cached_tokens?: number } | undefined;
+      if (typeof details?.cached_tokens === 'number') state.usage.cache_hit_tokens = details.cached_tokens;
+    }
+  } catch {
+    // ignore non-JSON keepalive
+  }
+}
+
 function parseSseCompletion(rawText: string): {
   content: string;
   reasoning: string;
   usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
   error?: string;
 } {
-  let content = '';
-  let reasoning = '';
-  let error: string | undefined;
-  const usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number } = {
-    prompt_tokens: 0,
-    completion_tokens: 0,
+  const state: {
+    content: string;
+    reasoning: string;
+    usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
+    error?: string;
+  } = {
+    content: '',
+    reasoning: '',
+    usage: { prompt_tokens: 0, completion_tokens: 0 },
   };
-
   for (const rawLine of rawText.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line.startsWith('data:')) continue;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === '[DONE]') continue;
-    try {
-      const ev = JSON.parse(payload) as Record<string, unknown>;
-      if (ev.error) {
-        const errObj = ev.error as { message?: string; msg?: string; code?: string | number };
-        error = errObj.message || errObj.msg || JSON.stringify(ev.error);
-        continue;
-      }
-      if (ev.code !== undefined && ev.code !== 0 && ev.code !== 200) {
-        error = `code=${ev.code} ${String(ev.msg || '')}`;
-        continue;
-      }
-      const choices = Array.isArray(ev.choices) ? ev.choices : [];
-      for (const ch of choices) {
-        const delta = (ch.delta || ch.message || {}) as Record<string, unknown>;
-        if (typeof delta.content === 'string') content += delta.content;
-        if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
-      }
-      if (ev.usage && typeof ev.usage === 'object') {
-        const u = ev.usage as Record<string, unknown>;
-        if (typeof u.prompt_tokens === 'number') usage.prompt_tokens = u.prompt_tokens;
-        if (typeof u.completion_tokens === 'number') usage.completion_tokens = u.completion_tokens;
-        if (typeof u.credit === 'number') usage.credit = u.credit;
-        const details = u.prompt_tokens_details as { cached_tokens?: number } | undefined;
-        if (typeof details?.cached_tokens === 'number') usage.cache_hit_tokens = details.cached_tokens;
-      }
-    } catch {
-      // ignore non-JSON keepalive
-    }
+    parseSseLine(rawLine, state);
   }
-  return { content, reasoning, usage, error };
+  return state;
+}
+
+function normalizeMessageContent(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') {
+          const p = part as Record<string, unknown>;
+          if (typeof p.text === 'string') return p.text;
+          if (typeof p.content === 'string') return p.content;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (content == null) return '';
+  return String(content);
+}
+
+function streamPostSse(
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  onStreamOpen?: () => void,
+  onDelta?: (delta: { content?: string; reasoning?: string }) => void,
+): Promise<{
+  status: number;
+  rawText: string;
+  parsed: ReturnType<typeof parseSseCompletion>;
+  firstDeltaMs: number | null;
+}> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const started = Date.now();
+    let offset = 0;
+    let carry = '';
+    let opened = false;
+    let firstDeltaMs: number | null = null;
+    const state: {
+      content: string;
+      reasoning: string;
+      usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
+      error?: string;
+    } = {
+      content: '',
+      reasoning: '',
+      usage: { prompt_tokens: 0, completion_tokens: 0 },
+    };
+
+    const emitDelta = (d: { content?: string; reasoning?: string }) => {
+      if (firstDeltaMs === null) firstDeltaMs = Date.now() - started;
+      if (!opened) {
+        opened = true;
+        onStreamOpen?.();
+      }
+      onDelta?.(d);
+    };
+
+    const drain = (final: boolean) => {
+      if (xhr.status < 200 || xhr.status >= 300) return;
+      const text = xhr.responseText || '';
+      if (text.length > offset) {
+        const chunk = text.slice(offset);
+        offset = text.length;
+        const combined = carry + chunk;
+        const lines = combined.split(/\r?\n/);
+        carry = final ? '' : (lines.pop() ?? '');
+        for (const ln of lines) {
+          parseSseLine(ln, state, emitDelta);
+        }
+      }
+      if (final && carry) {
+        parseSseLine(carry, state, emitDelta);
+        carry = '';
+      }
+    };
+
+    xhr.open('POST', url, true);
+    for (const [k, v] of Object.entries(headers)) {
+      try {
+        xhr.setRequestHeader(k, v);
+      } catch {
+        // ignore restricted headers
+      }
+    }
+    xhr.onprogress = () => drain(false);
+    xhr.onload = () => {
+      drain(true);
+      resolve({
+        status: xhr.status,
+        rawText: xhr.responseText || '',
+        parsed: state,
+        firstDeltaMs,
+      });
+    };
+    xhr.onerror = () => reject(new Error('Network request failed'));
+    xhr.ontimeout = () => reject(new Error('Upstream request timeout'));
+    xhr.timeout = 170_000;
+    xhr.send(body);
+  });
 }
 
 export async function tencentChat(
   acc: StoredAccountAuth,
   opts: {
     model: string;
-    messages: { role: string; content: string }[];
+    messages: { role: string; content: unknown }[];
     reasoning_effort?: string;
     max_tokens?: number;
+    temperature?: number;
+    top_p?: number;
+    stop?: string | string[];
+    onStreamOpen?: () => void;
+    onDelta?: (delta: { content?: string; reasoning?: string }) => void;
   },
 ): Promise<{
   ok: boolean;
   status: number;
   latencyMs: number;
+  firstTokenMs?: number | null;
   content: string;
   reasoning: string;
   usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
@@ -747,9 +876,13 @@ export async function tencentChat(
 }> {
   const traceId = randomHex32();
   const { base, headers } = chatHeaders(acc, traceId);
-  const messages = opts.messages[0]?.role === 'system'
-    ? opts.messages
-    : [{ role: 'system', content: 'You are a helpful assistant.' }, ...opts.messages];
+  const normalizedMsgs = opts.messages.map((m) => ({
+    role: m.role || 'user',
+    content: normalizeMessageContent(m.content),
+  }));
+  const messages = normalizedMsgs[0]?.role === 'system'
+    ? normalizedMsgs
+    : [{ role: 'system', content: 'You are a helpful assistant.' }, ...normalizedMsgs];
 
   const payload: Record<string, unknown> = {
     model: opts.model,
@@ -759,36 +892,57 @@ export async function tencentChat(
   };
   if (opts.reasoning_effort) payload.reasoning_effort = opts.reasoning_effort;
   if (opts.max_tokens) payload.max_tokens = opts.max_tokens;
+  if (typeof opts.temperature === 'number') payload.temperature = opts.temperature;
+  if (typeof opts.top_p === 'number') payload.top_p = opts.top_p;
+  if (opts.stop !== undefined) payload.stop = opts.stop;
 
   const started = Date.now();
   const paths = ['/v2/chat/completions', '/console/chat/completions'];
+  const serializedBody = JSON.stringify(payload);
+  const useXhrStream = Boolean(opts.onDelta && typeof XMLHttpRequest !== 'undefined');
 
   try {
     for (let i = 0; i < paths.length; i++) {
-      const resp = await fetch(`${base}${paths[i]}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-      });
-      const text = await resp.text();
-      if (resp.status >= 400) {
+      const targetUrl = `${base}${paths[i]}`;
+      let respStatus = 0;
+      let text = '';
+      let parsed: ReturnType<typeof parseSseCompletion>;
+      let firstTokenMs: number | null = null;
+
+      if (useXhrStream) {
+        const res = await streamPostSse(targetUrl, headers, serializedBody, opts.onStreamOpen, opts.onDelta);
+        respStatus = res.status;
+        text = res.rawText;
+        parsed = res.parsed;
+        firstTokenMs = res.firstDeltaMs;
+      } else {
+        const resp = await fetch(targetUrl, {
+          method: 'POST',
+          headers,
+          body: serializedBody,
+        });
+        respStatus = resp.status;
+        text = await resp.text();
+        parsed = parseSseCompletion(text);
+      }
+
+      if (respStatus >= 400 || respStatus === 0) {
         const isChannel = (text.includes('11-128') || text.includes('11128')) &&
           (text.includes('渠道校验') || text.toLowerCase().includes('channel'));
         if (isChannel && i < paths.length - 1) continue;
         return {
           ok: false,
-          status: resp.status,
+          status: respStatus || 502,
           latencyMs: Date.now() - started,
           content: '',
           reasoning: '',
           usage: { prompt_tokens: 0, completion_tokens: 0 },
-          error: `HTTP ${resp.status}: ${text.slice(0, 220)}`,
+          error: `HTTP ${respStatus || 502}: ${text.slice(0, 220)}`,
           traceId,
           upstreamBody: payload,
         };
       }
 
-      const parsed = parseSseCompletion(text);
       if (parsed.error && !parsed.content && !parsed.reasoning) {
         return {
           ok: false,
@@ -806,6 +960,7 @@ export async function tencentChat(
         ok: true,
         status: 200,
         latencyMs: Date.now() - started,
+        firstTokenMs,
         content: parsed.content,
         reasoning: parsed.reasoning,
         usage: parsed.usage,

@@ -4,6 +4,7 @@ import type { ServerProfile } from '@/types/api';
 import { storeGetJSON, storeSetJSON } from './storage';
 
 const KEY_GATEWAY_PORT = 'wb_local_gateway_port_v1';
+const KEY_GATEWAY_ENABLED = 'wb_local_gateway_enabled_v1';
 export const DEFAULT_GATEWAY_PORT = 7864;
 
 export interface EndpointInfo {
@@ -11,6 +12,7 @@ export interface EndpointInfo {
   port: string;
   gatewayHost: string;
   baseUrlV1: string;
+  loopbackUrlV1: string;
   isRemote: boolean;
 }
 
@@ -23,6 +25,15 @@ export async function saveGatewayPort(port: number): Promise<number> {
   const clamped = Math.max(1, Math.min(65535, Math.round(port || DEFAULT_GATEWAY_PORT)));
   await storeSetJSON(KEY_GATEWAY_PORT, clamped);
   return clamped;
+}
+
+export async function getGatewayEnabledPref(): Promise<boolean> {
+  return storeGetJSON<boolean>(KEY_GATEWAY_ENABLED, true);
+}
+
+export async function saveGatewayEnabledPref(enabled: boolean): Promise<boolean> {
+  await storeSetJSON(KEY_GATEWAY_ENABLED, enabled);
+  return enabled;
 }
 
 export async function detectDeviceLocalIp(): Promise<string> {
@@ -55,6 +66,7 @@ export function resolveEndpointInfo(
         port,
         gatewayHost: parsed.hostname,
         baseUrlV1: `${cleanBase}/v1`,
+        loopbackUrlV1: `${cleanBase}/v1`,
         isRemote: true,
       };
     } catch {
@@ -68,6 +80,7 @@ export function resolveEndpointInfo(
     port: portStr,
     gatewayHost: host,
     baseUrlV1: `http://${host}:${portStr}/v1`,
+    loopbackUrlV1: `http://127.0.0.1:${portStr}/v1`,
     isRemote: false,
   };
 }

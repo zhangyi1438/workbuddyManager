@@ -2,7 +2,7 @@
   "expo": {
     "name": "WorkBuddy Manager",
     "slug": "workbuddy-mobile",
-    "version": "1.0.2",
+    "version": "1.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "workbuddy",
@@ -28,7 +28,7 @@
         "backgroundColor": "#0B0F19"
       },
       "package": "com.ithtelab.workbuddymanager",
-      "versionCode": 3,
+      "versionCode": 4,
       "usesCleartextTraffic": true
     },
     "web": {
@@ -38,7 +38,8 @@
     },
     "plugins": [
       "expo-router",
-      "expo-secure-store"
+      "expo-secure-store",
+      "./plugins/withLocalGateway"
     ],
     "experiments": {
       "typedRoutes": false

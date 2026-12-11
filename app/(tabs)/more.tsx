@@ -183,7 +183,7 @@ export default function MoreScreen() {
         <Text style={{ color: colors.danger, fontWeight: '700', fontSize: 14 }}>切换服务器 / 退出登录</Text>
       </TouchableOpacity>
       <Text style={{ color: colors.textMuted, fontSize: 11, textAlign: 'center', marginTop: 14 }}>
-        WorkBuddy Mobile v1.0.2 · 支持自动模型选配与本机 IP/端口展示
+        WorkBuddy Mobile v1.1.0 · 内置手机端本地 OpenAI HTTP 网关服务
       </Text>
     </ScrollView>
   );

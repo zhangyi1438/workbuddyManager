@@ -1703,6 +1703,314 @@ class LocalStandaloneEngine {
       return item;
     });
   }
+
+  /* ── Local Built-in OpenAI HTTP Gateway Methods ── */
+  async gatewayHealth(): Promise<{
+    ok: boolean;
+    accounts_total: number;
+    accounts_healthy: number;
+    keys_total: number;
+    keys_enabled: number;
+  }> {
+    const db = await this.ensureLoaded();
+    const accounts = db.accounts.map((a) => this.toPublicAccount(a));
+    return {
+      ok: true,
+      accounts_total: accounts.length,
+      accounts_healthy: accounts.filter((a) => a.healthy).length,
+      keys_total: db.keys.length,
+      keys_enabled: db.keys.filter((k) => k.enabled).length,
+    };
+  }
+
+  private resolveGatewayKey(db: StandaloneDB, rawKey: string): { key?: ApiKey; status?: number; error?: string; code?: string } {
+    const token = rawKey.trim();
+    if (!token) {
+      return {
+        status: 401,
+        code: 'missing_api_key',
+        error: '未提供 API Key。请先在 WorkBuddy App「密钥」页面新建并复制密钥，然后在客户端填写 API Key。',
+      };
+    }
+    const found = db.keys.find((k) => k.key === token);
+    if (!found) {
+      return {
+        status: 401,
+        code: 'invalid_api_key',
+        error: '无效的 API Key。请检查客户端填写的密钥是否与 WorkBuddy App「密钥」页面中的明文一致。',
+      };
+    }
+    if (!found.enabled) {
+      return { status: 403, code: 'key_disabled', error: `密钥「${found.name}」已被停用` };
+    }
+    if (found.expires_at != null && found.expires_at < nowSec()) {
+      return { status: 403, code: 'key_expired', error: `密钥「${found.name}」已过期` };
+    }
+    if (found.quota != null && found.quota > 0 && found.used_tokens >= found.quota) {
+      return { status: 429, code: 'quota_exceeded', error: `密钥「${found.name}」总 Token 额度已用尽` };
+    }
+    if (found.daily_quota > 0 && found.daily_used_tokens >= found.daily_quota) {
+      return { status: 429, code: 'daily_quota_exceeded', error: `密钥「${found.name}」当日 Token 额度已用尽` };
+    }
+    if (found.quota_credit > 0 && found.used_credit >= found.quota_credit) {
+      return { status: 429, code: 'credit_quota_exceeded', error: `密钥「${found.name}」积分额度已用尽` };
+    }
+    return { key: found };
+  }
+
+  async gatewayListModels(rawKey?: string): Promise<{
+    ok: boolean;
+    status: number;
+    error?: string;
+    code?: string;
+    models?: { id: string; object: 'model'; created: number; owned_by: string }[];
+  }> {
+    const db = await this.ensureLoaded();
+    let matchedKey: ApiKey | undefined;
+    if (rawKey && rawKey.trim()) {
+      const check = this.resolveGatewayKey(db, rawKey);
+      if (!check.key) {
+        return { ok: false, status: check.status || 401, error: check.error, code: check.code };
+      }
+      matchedKey = check.key;
+    }
+
+    const realms: Realm[] = matchedKey?.realm === 'cn' || matchedKey?.realm === 'global'
+      ? [matchedKey.realm]
+      : ['cn', 'global'];
+
+    const map = new Map<string, CatalogModel>();
+    for (const r of realms) {
+      try {
+        const cat = await this.getCatalog(r, false);
+        for (const m of cat.models || []) {
+          if (!map.has(m.id)) map.set(m.id, m);
+        }
+      } catch {
+        // ignore single realm failure
+      }
+    }
+    if (map.size === 0) {
+      for (const m of FALLBACK_CATALOG_MODELS) map.set(m.id, m);
+    }
+
+    let list = Array.from(map.values());
+    if (matchedKey && matchedKey.models && matchedKey.models.length > 0) {
+      const allow = new Set(matchedKey.models);
+      const filtered = list.filter((m) => allow.has(m.id));
+      for (const id of matchedKey.models) {
+        if (!filtered.some((m) => m.id === id)) {
+          filtered.push({
+            id,
+            name: id,
+            context_length: 128_000,
+            max_output_tokens: 16_000,
+            efforts: [],
+            default_effort: '',
+            supports_images: null,
+            vendor: 'workbuddy',
+            series: '自定义',
+          });
+        }
+      }
+      list = filtered;
+    }
+
+    const created = nowSec();
+    const models = list.map((m) => ({
+      id: m.id,
+      object: 'model' as const,
+      created,
+      owned_by: m.vendor || 'workbuddy',
+    }));
+    // Also expose model aliases from db.modelMap if allowed
+    for (const alias of Object.keys(db.modelMap || {})) {
+      if (!models.some((m) => m.id === alias)) {
+        if (!matchedKey || !matchedKey.models?.length || matchedKey.models.includes(alias)) {
+          models.push({ id: alias, object: 'model', created, owned_by: 'workbuddy-alias' });
+        }
+      }
+    }
+    return { ok: true, status: 200, models };
+  }
+
+  async gatewayChat(opts: {
+    apiKey: string;
+    model: string;
+    messages: { role: string; content: unknown }[];
+    stream?: boolean;
+    reasoning_effort?: string;
+    max_tokens?: number;
+    temperature?: number;
+    top_p?: number;
+    stop?: string | string[];
+    remoteIp: string;
+    userAgent: string;
+    onStreamOpen?: () => void;
+    onDelta?: (delta: { content?: string; reasoning?: string }) => void;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    error?: string;
+    code?: string;
+    streamStarted?: boolean;
+    content?: string;
+    reasoning?: string;
+    model?: string;
+    usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; credit?: number };
+  }> {
+    const db = await this.ensureLoaded();
+    const check = this.resolveGatewayKey(db, opts.apiKey);
+    if (!check.key) {
+      return { ok: false, status: check.status || 401, error: check.error, code: check.code };
+    }
+    const key = check.key;
+
+    const reqModel = (opts.model || '').trim() || 'claude-4-sonnet';
+    const mappedModel = db.modelMap[reqModel] || reqModel;
+    if (key.models && key.models.length > 0 && !key.models.includes(reqModel) && !key.models.includes(mappedModel)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'model_not_allowed',
+        error: `模型「${reqModel}」不在密钥「${key.name}」的允许模型列表中`,
+      };
+    }
+
+    const now = nowSec();
+    const targetRealm = key.realm === 'cn' || key.realm === 'global' ? key.realm : null;
+    const candidates = db.accounts
+      .filter(
+        (a) =>
+          (targetRealm == null || (a.realm || 'cn') === targetRealm) &&
+          !a.manual_disabled &&
+          !a.disabled &&
+          !a.needs_relogin &&
+          a.expires_at > now &&
+          (!a.cooling_until || a.cooling_until <= now),
+      )
+      .sort((a, b) => (b.weight || 1) - (a.weight || 1) || (a.last_used || 0) - (b.last_used || 0));
+
+    if (candidates.length === 0) {
+      const realmLabel = targetRealm === 'global' ? '国际版' : targetRealm === 'cn' ? '国内版' : '本机';
+      return {
+        ok: false,
+        status: 503,
+        code: 'no_healthy_account',
+        error: `${realmLabel}账号池暂无可用健康账号，请先在 WorkBuddy App「账号池」扫码添加或导入账号`,
+      };
+    }
+
+    let lastStatus = 502;
+    let lastErr = '上游调用失败';
+    let streamStarted = false;
+
+    for (const acc of candidates.slice(0, 3)) {
+      let localOpened = false;
+      const res = await tencentChat(acc, {
+        model: mappedModel,
+        messages: opts.messages,
+        reasoning_effort: opts.reasoning_effort,
+        max_tokens: opts.max_tokens,
+        temperature: opts.temperature,
+        top_p: opts.top_p,
+        stop: opts.stop,
+        onStreamOpen: opts.stream
+          ? () => {
+              localOpened = true;
+              streamStarted = true;
+              opts.onStreamOpen?.();
+            }
+          : undefined,
+        onDelta: opts.stream ? opts.onDelta : undefined,
+      });
+
+      acc.last_used = nowSec();
+      const totalTokens = (res.usage.prompt_tokens || 0) + (res.usage.completion_tokens || 0);
+      const logId = this.allocId(db);
+      db.requestLogs.unshift({
+        id: logId,
+        ts: nowSec(),
+        key_id: key.id,
+        key_name: key.name,
+        ip: opts.remoteIp || '127.0.0.1',
+        model: reqModel,
+        mapped_model: mappedModel,
+        effort: opts.reasoning_effort || null,
+        channel: 'gateway',
+        status: res.status,
+        prompt_tokens: res.usage.prompt_tokens,
+        completion_tokens: res.usage.completion_tokens,
+        cost: null,
+        latency_ms: res.latencyMs,
+        first_token_ms: res.firstTokenMs ?? Math.min(res.latencyMs, Math.round(res.latencyMs * 0.25)),
+        first_frame_ms: res.firstTokenMs ?? Math.min(res.latencyMs, Math.round(res.latencyMs * 0.15)),
+        cache_hit_tokens: res.usage.cache_hit_tokens ?? null,
+        cache_miss_tokens:
+          res.usage.cache_hit_tokens != null
+            ? Math.max(0, res.usage.prompt_tokens - res.usage.cache_hit_tokens)
+            : null,
+        cache_write_tokens: 0,
+        ua: opts.userAgent || 'OpenAI-Client',
+        error: res.ok ? null : res.error || null,
+        stream: Boolean(opts.stream),
+        credit: res.usage.credit ?? null,
+        account: `${acc.nickname}(${acc.uid.slice(0, 8)})`,
+      });
+      if (db.requestLogs.length > 500) db.requestLogs.length = 500;
+
+      if (res.ok) {
+        acc.success_count += 1;
+        key.last_used_at = nowSec();
+        key.used_tokens = (key.used_tokens || 0) + totalTokens;
+        key.daily_used_tokens = (key.daily_used_tokens || 0) + totalTokens;
+        if (typeof res.usage.credit === 'number') {
+          key.used_credit = Number(((key.used_credit || 0) + res.usage.credit).toFixed(4));
+        }
+        if (db.tapEnabled) {
+          const simpleMsgs = opts.messages.map((m) => ({
+            role: m.role || 'user',
+            content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
+          }));
+          this.recordLocalTrace(
+            db,
+            { model: reqModel, messages: simpleMsgs, reasoning_effort: opts.reasoning_effort },
+            mappedModel,
+            res,
+          );
+        }
+        await this.persist();
+        return {
+          ok: true,
+          status: 200,
+          streamStarted,
+          content: res.content,
+          reasoning: res.reasoning || undefined,
+          model: reqModel,
+          usage: {
+            prompt_tokens: res.usage.prompt_tokens || 0,
+            completion_tokens: res.usage.completion_tokens || 0,
+            total_tokens: totalTokens,
+            credit: res.usage.credit,
+          },
+        };
+      }
+
+      acc.err_total += 1;
+      lastStatus = res.status || 502;
+      lastErr = res.error || `HTTP ${res.status}`;
+      if (res.status === 429) {
+        acc.cooling_until = nowSec() + 300;
+      } else if (res.status === 401) {
+        acc.needs_relogin = true;
+        this.recordRisk(db, acc, 'gateway_chat', 401, lastErr);
+      }
+      await this.persist();
+      if (localOpened) break;
+    }
+
+    return { ok: false, status: lastStatus, error: lastErr, streamStarted };
+  }
 }
 
 export const localEngine = new LocalStandaloneEngine();
