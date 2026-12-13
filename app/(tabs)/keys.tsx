@@ -517,7 +517,7 @@ export default function KeysScreen() {
                 </Text>
               </TouchableOpacity>
               <Text style={{ color: colors.textMuted, fontSize: 10, flex: 1 }} numberOfLines={2}>
-                {probeMsg || '请保持本 App 在后台运行（通知栏常驻保活），外部客户端即可随时调用 /v1/models 与 /v1/chat/completions'}
+                {probeMsg || '已支持 OpenAI (/v1/chat/completions)、Anthropic (/v1/messages) 与工具调用 (MCP / Function Calling)'}
               </Text>
             </View>
           )}

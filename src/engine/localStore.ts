@@ -68,6 +68,9 @@ import {
   tencentProbeAccount,
   tencentRefreshToken,
   tencentStartLogin,
+  type ChatStreamDelta,
+  type OpenAiMessageInput,
+  type OpenAiToolCall,
   type StoredAccountAuth,
 } from './tencent';
 
@@ -1006,24 +1009,46 @@ class LocalStandaloneEngine {
 
   private recordLocalTrace(
     db: StandaloneDB,
-    req: { model: string; messages: { role: string; content: string }[]; reasoning_effort?: string },
+    req: {
+      model: string;
+      messages: { role: string; content: string }[];
+      reasoning_effort?: string;
+      tools?: unknown[];
+      protocol?: 'chat' | 'messages';
+    },
     mappedModel: string,
     res: Awaited<ReturnType<typeof tencentChat>>,
   ) {
     const firstUser = req.messages.find((m) => m.role === 'user')?.content?.slice(0, 40) || 'chat';
     const fp = `local_${firstUser}`;
+    const proto = req.protocol || 'chat';
+    const toolNames = Array.isArray(req.tools)
+      ? req.tools
+          .map((t) => {
+            if (!t || typeof t !== 'object') return '';
+            const obj = t as Record<string, unknown>;
+            const fn = obj.function as Record<string, unknown> | undefined;
+            return String(fn?.name || obj.name || '');
+          })
+          .filter(Boolean)
+      : [];
+    const reconTools = (res.toolCalls || []).map((tc) => ({
+      id: tc.id,
+      name: tc.function.name,
+      arguments: tc.function.arguments,
+    }));
     let sess = db.tapSessions.find((s) => s.fingerprint === fp);
     if (!sess) {
       sess = {
         id: this.allocId(db),
         fingerprint: fp,
         key_id: null,
-        key_name: '手机演练场',
+        key_name: '手机网关',
         client: 'mobile',
-        client_ua: 'WorkBuddy-Mobile/1.0',
+        client_ua: 'WorkBuddy-Mobile/1.2',
         kind: 'main',
         parent_id: null,
-        protocol: 'chat',
+        protocol: proto,
         model: mappedModel,
         started_at: nowSec(),
         updated_at: nowSec(),
@@ -1044,7 +1069,7 @@ class LocalStandaloneEngine {
     sess.completion_tokens += res.usage.completion_tokens;
 
     const reqStr = JSON.stringify(req);
-    const respStr = JSON.stringify({ content: res.content, reasoning: res.reasoning });
+    const respStr = JSON.stringify({ content: res.content, reasoning: res.reasoning, tool_calls: reconTools });
     sess.items.push({
       id: turnId,
       seq,
@@ -1052,7 +1077,7 @@ class LocalStandaloneEngine {
       status: res.status,
       stream: true,
       latency_ms: res.latencyMs,
-      first_token_ms: Math.round(res.latencyMs * 0.25),
+      first_token_ms: res.firstTokenMs ?? Math.round(res.latencyMs * 0.25),
       model: req.model,
       mapped_model: mappedModel,
       prompt_tokens: res.usage.prompt_tokens,
@@ -1062,7 +1087,7 @@ class LocalStandaloneEngine {
       cost: null,
       error: res.error || null,
       truncated: false,
-      protocol: 'chat',
+      protocol: proto,
       request_bytes: reqStr.length,
       response_bytes: respStr.length,
     });
@@ -1075,7 +1100,7 @@ class LocalStandaloneEngine {
       status: res.status,
       stream: true,
       latency_ms: res.latencyMs,
-      first_token_ms: Math.round(res.latencyMs * 0.25),
+      first_token_ms: res.firstTokenMs ?? Math.round(res.latencyMs * 0.25),
       model: req.model,
       mapped_model: mappedModel,
       prompt_tokens: res.usage.prompt_tokens,
@@ -1085,32 +1110,32 @@ class LocalStandaloneEngine {
       cost: null,
       error: res.error || null,
       truncated: false,
-      protocol: 'chat',
-      path: '/v2/chat/completions',
+      protocol: proto,
+      path: proto === 'messages' ? '/v1/messages' : '/v2/chat/completions',
       request_ok: true,
       request_raw: null,
       request: { body: req, upstream_body: res.upstreamBody },
-      response: { content: res.content, reasoning: res.reasoning, usage: res.usage },
+      response: { content: res.content, reasoning: res.reasoning, tool_calls: reconTools, usage: res.usage },
       response_ok: true,
       response_raw: null,
-      recon: { text: res.content, reasoning: res.reasoning, tool_calls: [], finish: 'stop' },
+      recon: { text: res.content, reasoning: res.reasoning, tool_calls: reconTools, finish: res.finishReason || 'stop' },
       usage: res.usage as Record<string, unknown>,
       summary: {
         messages: req.messages.length,
         roles: { user: req.messages.filter((m) => m.role === 'user').length },
-        tools: 0,
+        tools: toolNames.length,
         system_chars: 0,
-        tool_names: [],
+        tool_names: toolNames,
       },
       upstream_response: res.usage,
       upstream_response_ok: true,
-      upstream_recon: { text: res.content, reasoning: res.reasoning, tool_calls: [] },
-      client_response: { content: res.content },
+      upstream_recon: { text: res.content, reasoning: res.reasoning, tool_calls: reconTools },
+      client_response: { content: res.content, tool_calls: reconTools },
       client_response_ok: true,
       client_response_raw: null,
       client_recon: null,
       passthrough: req.model === mappedModel,
-      client_protocol: 'chat',
+      client_protocol: proto,
       trace_id: res.traceId,
     };
   }
@@ -1837,17 +1862,22 @@ class LocalStandaloneEngine {
   async gatewayChat(opts: {
     apiKey: string;
     model: string;
-    messages: { role: string; content: unknown }[];
+    messages: OpenAiMessageInput[];
     stream?: boolean;
     reasoning_effort?: string;
     max_tokens?: number;
     temperature?: number;
     top_p?: number;
     stop?: string | string[];
+    tools?: unknown[];
+    tool_choice?: unknown;
+    parallel_tool_calls?: boolean;
+    response_format?: unknown;
+    protocol?: 'chat' | 'messages';
     remoteIp: string;
     userAgent: string;
     onStreamOpen?: () => void;
-    onDelta?: (delta: { content?: string; reasoning?: string }) => void;
+    onDelta?: (delta: ChatStreamDelta) => void;
   }): Promise<{
     ok: boolean;
     status: number;
@@ -1856,6 +1886,8 @@ class LocalStandaloneEngine {
     streamStarted?: boolean;
     content?: string;
     reasoning?: string;
+    toolCalls?: OpenAiToolCall[];
+    finishReason?: string;
     model?: string;
     usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; credit?: number };
   }> {
@@ -1915,6 +1947,10 @@ class LocalStandaloneEngine {
         temperature: opts.temperature,
         top_p: opts.top_p,
         stop: opts.stop,
+        tools: opts.tools,
+        tool_choice: opts.tool_choice,
+        parallel_tool_calls: opts.parallel_tool_calls,
+        response_format: opts.response_format,
         onStreamOpen: opts.stream
           ? () => {
               localOpened = true;
@@ -1937,7 +1973,7 @@ class LocalStandaloneEngine {
         model: reqModel,
         mapped_model: mappedModel,
         effort: opts.reasoning_effort || null,
-        channel: 'gateway',
+        channel: opts.protocol === 'messages' ? 'anthropic' : 'gateway',
         status: res.status,
         prompt_tokens: res.usage.prompt_tokens,
         completion_tokens: res.usage.completion_tokens,
@@ -1951,7 +1987,7 @@ class LocalStandaloneEngine {
             ? Math.max(0, res.usage.prompt_tokens - res.usage.cache_hit_tokens)
             : null,
         cache_write_tokens: 0,
-        ua: opts.userAgent || 'OpenAI-Client',
+        ua: opts.userAgent || (opts.protocol === 'messages' ? 'Anthropic-Client' : 'OpenAI-Client'),
         error: res.ok ? null : res.error || null,
         stream: Boolean(opts.stream),
         credit: res.usage.credit ?? null,
@@ -1974,7 +2010,13 @@ class LocalStandaloneEngine {
           }));
           this.recordLocalTrace(
             db,
-            { model: reqModel, messages: simpleMsgs, reasoning_effort: opts.reasoning_effort },
+            {
+              model: reqModel,
+              messages: simpleMsgs,
+              reasoning_effort: opts.reasoning_effort,
+              tools: opts.tools,
+              protocol: opts.protocol || 'chat',
+            },
             mappedModel,
             res,
           );
@@ -1986,6 +2028,8 @@ class LocalStandaloneEngine {
           streamStarted,
           content: res.content,
           reasoning: res.reasoning || undefined,
+          toolCalls: res.toolCalls,
+          finishReason: res.finishReason,
           model: reqModel,
           usage: {
             prompt_tokens: res.usage.prompt_tokens || 0,

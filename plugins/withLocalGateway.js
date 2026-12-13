@@ -136,7 +136,11 @@ private class PendingHttpResponse(
 
     @Synchronized
     fun sendFull(statusCode: Int, extraHeaders: Map<String, String>, bodyStr: String) {
-        if (closed.get() || !headerSent.compareAndSet(false, true)) return
+        if (closed.get()) return
+        if (!headerSent.compareAndSet(false, true)) {
+            endStream()
+            return
+        }
         try {
             val bodyBytes = bodyStr.toByteArray(StandardCharsets.UTF_8)
             val sb = StringBuilder()

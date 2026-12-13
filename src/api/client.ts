@@ -1443,7 +1443,7 @@ export const systemApi = {
     if (client.isLocal()) {
       const accs = await localEngine.listAccounts();
       return {
-        manager: 'Mobile v1.1.0 (独立版 · 内置网关)',
+        manager: 'Mobile v1.2.0 (独立版 · 双协议+工具调用)',
         upstream_connected: true,
         upstream_accounts: accs.total,
         upstream_dir: 'On-Device Storage',

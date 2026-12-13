@@ -674,16 +674,70 @@ export async function tencentFetchModels(acc: StoredAccountAuth): Promise<{ ok: 
   }
 }
 
-/* ── 6. Direct Chat & Account Probe (SSE aggregation) ── */
+/* ── 6. Direct Chat & Account Probe (SSE aggregation + Tool Calling) ── */
+export interface OpenAiToolCallDelta {
+  index: number;
+  id?: string;
+  type?: 'function';
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+}
+
+export interface OpenAiToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export interface ChatStreamDelta {
+  content?: string;
+  reasoning?: string;
+  tool_calls?: OpenAiToolCallDelta[];
+}
+
+export interface OpenAiMessageInput {
+  role: string;
+  content?: unknown;
+  name?: string;
+  tool_call_id?: string;
+  tool_calls?: unknown[];
+  [key: string]: unknown;
+}
+
+interface SseParseState {
+  content: string;
+  reasoning: string;
+  toolCallsMap: Map<number, OpenAiToolCall>;
+  finishReason: string | null;
+  usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
+  error?: string;
+}
+
+function createSseState(): SseParseState {
+  return {
+    content: '',
+    reasoning: '',
+    toolCallsMap: new Map(),
+    finishReason: null,
+    usage: { prompt_tokens: 0, completion_tokens: 0 },
+  };
+}
+
+function finalizeToolCalls(map: Map<number, OpenAiToolCall>): OpenAiToolCall[] {
+  return Array.from(map.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, tc]) => tc);
+}
+
 function parseSseLine(
   rawLine: string,
-  state: {
-    content: string;
-    reasoning: string;
-    usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
-    error?: string;
-  },
-  onDelta?: (delta: { content?: string; reasoning?: string }) => void,
+  state: SseParseState,
+  onDelta?: (delta: ChatStreamDelta) => void,
 ) {
   const line = rawLine.trim();
   if (!line.startsWith('data:')) return;
@@ -702,13 +756,57 @@ function parseSseLine(
     }
     const choices = Array.isArray(ev.choices) ? ev.choices : [];
     for (const ch of choices) {
+      if (typeof ch.finish_reason === 'string' && ch.finish_reason) {
+        state.finishReason = ch.finish_reason;
+      }
       const delta = (ch.delta || ch.message || {}) as Record<string, unknown>;
       const dc = typeof delta.content === 'string' ? delta.content : undefined;
       const dr = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : undefined;
       if (dc) state.content += dc;
       if (dr) state.reasoning += dr;
-      if ((dc || dr) && onDelta) {
-        onDelta({ content: dc, reasoning: dr });
+
+      let tcDeltas: OpenAiToolCallDelta[] | undefined;
+      if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+        tcDeltas = [];
+        delta.tool_calls.forEach((rawTc, arrIdx) => {
+          if (!rawTc || typeof rawTc !== 'object') return;
+          const tc = rawTc as Record<string, unknown>;
+          const idx = typeof tc.index === 'number' ? tc.index : arrIdx;
+          const fn = (tc.function && typeof tc.function === 'object' ? tc.function : {}) as Record<string, unknown>;
+          const rawId = typeof tc.id === 'string' && tc.id.trim() ? tc.id.trim() : undefined;
+          const rawName = typeof fn.name === 'string' ? fn.name : undefined;
+          const rawArgs = typeof fn.arguments === 'string' ? fn.arguments : undefined;
+
+          let existing = state.toolCallsMap.get(idx);
+          const isNew = !existing;
+          if (!existing) {
+            existing = {
+              id: rawId || `call_${randomHex32().slice(0, 16)}_${idx}`,
+              type: 'function',
+              function: { name: '', arguments: '' },
+            };
+            state.toolCallsMap.set(idx, existing);
+          }
+          if (rawId) existing.id = rawId;
+          if (rawName) existing.function.name += rawName;
+          if (rawArgs) existing.function.arguments += rawArgs;
+
+          const outDelta: OpenAiToolCallDelta = { index: idx };
+          if (isNew || rawId) {
+            outDelta.id = existing.id;
+            outDelta.type = 'function';
+          }
+          if (rawName !== undefined || rawArgs !== undefined) {
+            outDelta.function = {};
+            if (rawName !== undefined) outDelta.function.name = rawName;
+            if (rawArgs !== undefined) outDelta.function.arguments = rawArgs;
+          }
+          tcDeltas!.push(outDelta);
+        });
+      }
+
+      if ((dc || dr || (tcDeltas && tcDeltas.length > 0)) && onDelta) {
+        onDelta({ content: dc, reasoning: dr, tool_calls: tcDeltas });
       }
     }
     if (ev.usage && typeof ev.usage === 'object') {
@@ -724,29 +822,15 @@ function parseSseLine(
   }
 }
 
-function parseSseCompletion(rawText: string): {
-  content: string;
-  reasoning: string;
-  usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
-  error?: string;
-} {
-  const state: {
-    content: string;
-    reasoning: string;
-    usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
-    error?: string;
-  } = {
-    content: '',
-    reasoning: '',
-    usage: { prompt_tokens: 0, completion_tokens: 0 },
-  };
+function parseSseCompletion(rawText: string): SseParseState {
+  const state = createSseState();
   for (const rawLine of rawText.split(/\r?\n/)) {
     parseSseLine(rawLine, state);
   }
   return state;
 }
 
-function normalizeMessageContent(content: unknown): string {
+function flattenContentToString(content: unknown): string {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
     return content
@@ -766,16 +850,123 @@ function normalizeMessageContent(content: unknown): string {
   return String(content);
 }
 
+function normalizeMessageContent(content: unknown): string | Record<string, unknown>[] {
+  if (Array.isArray(content)) {
+    const hasImage = content.some(
+      (p) => p && typeof p === 'object' && (p as Record<string, unknown>).type === 'image_url',
+    );
+    if (hasImage) {
+      return content
+        .map((part) => {
+          if (typeof part === 'string') return { type: 'text', text: part };
+          if (part && typeof part === 'object') return part as Record<string, unknown>;
+          return null;
+        })
+        .filter((x): x is Record<string, unknown> => x !== null);
+    }
+  }
+  return flattenContentToString(content);
+}
+
+function normalizeUpstreamMessage(m: OpenAiMessageInput): Record<string, unknown> {
+  const rawRole = String(m.role || 'user').trim().toLowerCase();
+  const role = rawRole === 'developer' ? 'system' : rawRole;
+
+  if (role === 'tool') {
+    const msg: Record<string, unknown> = {
+      role: 'tool',
+      tool_call_id: String(m.tool_call_id || ''),
+      content: flattenContentToString(m.content),
+    };
+    if (typeof m.name === 'string' && m.name) msg.name = m.name;
+    return msg;
+  }
+
+  if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+    const normalizedCalls = m.tool_calls
+      .filter((tc): tc is Record<string, unknown> => Boolean(tc && typeof tc === 'object'))
+      .map((tc, i) => {
+        const fn = (tc.function && typeof tc.function === 'object' ? tc.function : {}) as Record<string, unknown>;
+        const args =
+          typeof fn.arguments === 'string'
+            ? fn.arguments
+            : fn.arguments != null
+              ? JSON.stringify(fn.arguments)
+              : '{}';
+        return {
+          id: typeof tc.id === 'string' && tc.id ? tc.id : `call_hist_${i}`,
+          type: 'function',
+          function: {
+            name: String(fn.name || ''),
+            arguments: args,
+          },
+        };
+      });
+    const msg: Record<string, unknown> = {
+      role: 'assistant',
+      content: m.content == null ? '' : flattenContentToString(m.content),
+      tool_calls: normalizedCalls,
+    };
+    if (typeof m.name === 'string' && m.name) msg.name = m.name;
+    return msg;
+  }
+
+  const msg: Record<string, unknown> = {
+    role,
+    content: role === 'system' ? flattenContentToString(m.content) : normalizeMessageContent(m.content),
+  };
+  if (typeof m.name === 'string' && m.name) msg.name = m.name;
+  return msg;
+}
+
+function normalizeToolsList(tools?: unknown[]): Record<string, unknown>[] | undefined {
+  if (!Array.isArray(tools) || tools.length === 0) return undefined;
+  const out: Record<string, unknown>[] = [];
+  for (const raw of tools) {
+    if (!raw || typeof raw !== 'object') continue;
+    const t = raw as Record<string, unknown>;
+    if (t.type === 'function' && t.function && typeof t.function === 'object') {
+      const fn = t.function as Record<string, unknown>;
+      const name = String(fn.name || '').trim();
+      if (!name) continue;
+      const normalizedFn: Record<string, unknown> = {
+        name,
+        parameters:
+          fn.parameters && typeof fn.parameters === 'object'
+            ? fn.parameters
+            : { type: 'object', properties: {} },
+      };
+      if (typeof fn.description === 'string' && fn.description) normalizedFn.description = fn.description;
+      if (typeof fn.strict === 'boolean') normalizedFn.strict = fn.strict;
+      out.push({ type: 'function', function: normalizedFn });
+    } else if (typeof t.name === 'string' && t.name.trim()) {
+      // Legacy / Anthropic-like tool object fallback
+      const normalizedFn: Record<string, unknown> = {
+        name: t.name.trim(),
+        parameters:
+          (t.input_schema && typeof t.input_schema === 'object'
+            ? t.input_schema
+            : t.parameters && typeof t.parameters === 'object'
+              ? t.parameters
+              : { type: 'object', properties: {} }),
+      };
+      if (typeof t.description === 'string' && t.description) normalizedFn.description = t.description;
+      out.push({ type: 'function', function: normalizedFn });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 function streamPostSse(
   url: string,
   headers: Record<string, string>,
   body: string,
   onStreamOpen?: () => void,
-  onDelta?: (delta: { content?: string; reasoning?: string }) => void,
+  onDelta?: (delta: ChatStreamDelta) => void,
 ): Promise<{
   status: number;
   rawText: string;
-  parsed: ReturnType<typeof parseSseCompletion>;
+  parsed: SseParseState;
   firstDeltaMs: number | null;
 }> {
   return new Promise((resolve, reject) => {
@@ -785,18 +976,9 @@ function streamPostSse(
     let carry = '';
     let opened = false;
     let firstDeltaMs: number | null = null;
-    const state: {
-      content: string;
-      reasoning: string;
-      usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
-      error?: string;
-    } = {
-      content: '',
-      reasoning: '',
-      usage: { prompt_tokens: 0, completion_tokens: 0 },
-    };
+    const state = createSseState();
 
-    const emitDelta = (d: { content?: string; reasoning?: string }) => {
+    const emitDelta = (d: ChatStreamDelta) => {
       if (firstDeltaMs === null) firstDeltaMs = Date.now() - started;
       if (!opened) {
         opened = true;
@@ -843,6 +1025,7 @@ function streamPostSse(
       });
     };
     xhr.onerror = () => reject(new Error('Network request failed'));
+    xhr.onabort = () => reject(new Error('Upstream request aborted'));
     xhr.ontimeout = () => reject(new Error('Upstream request timeout'));
     xhr.timeout = 170_000;
     xhr.send(body);
@@ -853,14 +1036,18 @@ export async function tencentChat(
   acc: StoredAccountAuth,
   opts: {
     model: string;
-    messages: { role: string; content: unknown }[];
+    messages: OpenAiMessageInput[];
     reasoning_effort?: string;
     max_tokens?: number;
     temperature?: number;
     top_p?: number;
     stop?: string | string[];
+    tools?: unknown[];
+    tool_choice?: unknown;
+    parallel_tool_calls?: boolean;
+    response_format?: unknown;
     onStreamOpen?: () => void;
-    onDelta?: (delta: { content?: string; reasoning?: string }) => void;
+    onDelta?: (delta: ChatStreamDelta) => void;
   },
 ): Promise<{
   ok: boolean;
@@ -869,6 +1056,8 @@ export async function tencentChat(
   firstTokenMs?: number | null;
   content: string;
   reasoning: string;
+  toolCalls: OpenAiToolCall[];
+  finishReason: string;
   usage: { prompt_tokens: number; completion_tokens: number; credit?: number; cache_hit_tokens?: number };
   error?: string;
   traceId: string;
@@ -876,10 +1065,7 @@ export async function tencentChat(
 }> {
   const traceId = randomHex32();
   const { base, headers } = chatHeaders(acc, traceId);
-  const normalizedMsgs = opts.messages.map((m) => ({
-    role: m.role || 'user',
-    content: normalizeMessageContent(m.content),
-  }));
+  const normalizedMsgs = opts.messages.map((m) => normalizeUpstreamMessage(m));
   const messages = normalizedMsgs[0]?.role === 'system'
     ? normalizedMsgs
     : [{ role: 'system', content: 'You are a helpful assistant.' }, ...normalizedMsgs];
@@ -895,6 +1081,15 @@ export async function tencentChat(
   if (typeof opts.temperature === 'number') payload.temperature = opts.temperature;
   if (typeof opts.top_p === 'number') payload.top_p = opts.top_p;
   if (opts.stop !== undefined) payload.stop = opts.stop;
+  const normalizedTools = normalizeToolsList(opts.tools);
+  if (normalizedTools) {
+    payload.tools = normalizedTools;
+    if (opts.tool_choice !== undefined) payload.tool_choice = opts.tool_choice;
+    if (typeof opts.parallel_tool_calls === 'boolean') payload.parallel_tool_calls = opts.parallel_tool_calls;
+  }
+  if (opts.response_format && typeof opts.response_format === 'object') {
+    payload.response_format = opts.response_format;
+  }
 
   const started = Date.now();
   const paths = ['/v2/chat/completions', '/console/chat/completions'];
@@ -906,7 +1101,7 @@ export async function tencentChat(
       const targetUrl = `${base}${paths[i]}`;
       let respStatus = 0;
       let text = '';
-      let parsed: ReturnType<typeof parseSseCompletion>;
+      let parsed: SseParseState;
       let firstTokenMs: number | null = null;
 
       if (useXhrStream) {
@@ -936,6 +1131,8 @@ export async function tencentChat(
           latencyMs: Date.now() - started,
           content: '',
           reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
           usage: { prompt_tokens: 0, completion_tokens: 0 },
           error: `HTTP ${respStatus || 502}: ${text.slice(0, 220)}`,
           traceId,
@@ -943,19 +1140,23 @@ export async function tencentChat(
         };
       }
 
-      if (parsed.error && !parsed.content && !parsed.reasoning) {
+      const toolCalls = finalizeToolCalls(parsed.toolCallsMap);
+      if (parsed.error && !parsed.content && !parsed.reasoning && toolCalls.length === 0) {
         return {
           ok: false,
           status: 500,
           latencyMs: Date.now() - started,
           content: '',
           reasoning: '',
+          toolCalls: [],
+          finishReason: 'stop',
           usage: parsed.usage,
           error: parsed.error,
           traceId,
           upstreamBody: payload,
         };
       }
+      const finishReason = toolCalls.length > 0 ? 'tool_calls' : (parsed.finishReason || 'stop');
       return {
         ok: true,
         status: 200,
@@ -963,6 +1164,8 @@ export async function tencentChat(
         firstTokenMs,
         content: parsed.content,
         reasoning: parsed.reasoning,
+        toolCalls,
+        finishReason,
         usage: parsed.usage,
         traceId,
         upstreamBody: payload,
@@ -974,6 +1177,8 @@ export async function tencentChat(
       latencyMs: Date.now() - started,
       content: '',
       reasoning: '',
+      toolCalls: [],
+      finishReason: 'stop',
       usage: { prompt_tokens: 0, completion_tokens: 0 },
       error: '所有上游路径均不可用',
       traceId,
@@ -986,6 +1191,8 @@ export async function tencentChat(
       latencyMs: Date.now() - started,
       content: '',
       reasoning: '',
+      toolCalls: [],
+      finishReason: 'stop',
       usage: { prompt_tokens: 0, completion_tokens: 0 },
       error: wrapNetError(e).message,
       traceId,
