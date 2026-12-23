@@ -85,7 +85,7 @@ function sha256Hex(ascii: string): string {
   words[words.length] = (asciiBitLength / maxWord) | 0;
   words[words.length] = asciiBitLength;
 
-  for (let j = 0; j < words.length; ) {
+  for (let j = 0; j < words.length;) {
     const w = words.slice(j, (j += 16));
     const oldHash = hash.slice(0);
 
@@ -104,10 +104,10 @@ function sha256Hex(ascii: string): string {
           i < 16
             ? w[i]
             : (w[i - 16] +
-                (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3)) +
-                w[i - 7] +
-                (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))) |
-              0);
+              (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3)) +
+              w[i - 7] +
+              (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))) |
+            0);
       const temp2 =
         (rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22)) +
         ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
@@ -282,7 +282,7 @@ export async function tencentStartLogin(realm: Realm = 'cn', targetUid?: string)
     const { code, data, msg } = await parseEnvelope(resp);
     const obj = data as { state?: string; authUrl?: string } | null;
     if (code !== 0 || !obj?.state || !obj?.authUrl) {
-      throw new Error(`获取腾讯授权二维码失败 (code=${code}${msg ? `, ${msg}` : ''})`);
+      throw new Error(`获取腾讯授权二维码/登录链接失败 (code=${code}${msg ? `, ${msg}` : ''})`);
     }
     pendingStates.set(obj.state, { realm, createdAt: Date.now(), targetUid });
     return { state: obj.state, authUrl: obj.authUrl, realm };
@@ -294,17 +294,17 @@ export async function tencentStartLogin(realm: Realm = 'cn', targetUid?: string)
 export async function tencentPollLogin(state: string, realm?: Realm): Promise<
   | { status: 'waiting' | 'expired' | 'invalid' | 'realm_mismatch'; expected?: Realm; got?: Realm }
   | {
-      status: 'ready';
-      uid: string;
-      nickname: string;
-      enterprise_id: string;
-      access_token: string;
-      refresh_token: string;
-      expires_at: number;
-      domain: string;
-      realm: Realm;
-      targetUid?: string;
-    }
+    status: 'ready';
+    uid: string;
+    nickname: string;
+    enterprise_id: string;
+    access_token: string;
+    refresh_token: string;
+    expires_at: number;
+    domain: string;
+    realm: Realm;
+    targetUid?: string;
+  }
 > {
   const entry = pendingStates.get(state);
   if (!entry) return { status: 'invalid' };
@@ -541,7 +541,7 @@ export async function tencentRefreshToken(acc: StoredAccountAuth): Promise<{
   message: string;
   patch?: Partial<StoredAccountAuth>;
 }> {
-  if (!acc.refresh_token) return { ok: false, message: '该账号没有 refreshToken，请重新扫码登录' };
+  if (!acc.refresh_token) return { ok: false, message: '该账号没有 refreshToken，请重新扫码或浏览器登录' };
   const realm = acc.realm || 'cn';
   const hdr = baseHeaders(realm, acc.access_token, acc.uid);
   hdr['X-Refresh-Token'] = acc.refresh_token;
@@ -564,7 +564,7 @@ export async function tencentRefreshToken(acc: StoredAccountAuth): Promise<{
     const raw = (await resp.json()) as Record<string, unknown>;
     const body = (raw.data && typeof raw.data === 'object' ? raw.data : raw) as Record<string, unknown>;
     const newAccess = String(body.accessToken || '');
-    if (!newAccess) return { ok: false, message: '响应未包含新 accessToken，需重新扫码' };
+    if (!newAccess) return { ok: false, message: '响应未包含新 accessToken，需重新扫码或浏览器登录' };
 
     const patch: Partial<StoredAccountAuth> = { access_token: newAccess, needs_relogin: false };
     if (body.refreshToken) patch.refresh_token = String(body.refreshToken);

@@ -911,7 +911,7 @@ async function handleIncomingRequest(req: IncomingGatewayRequest): Promise<void>
         ...health,
         status: 'ok',
         service: 'WorkBuddy Mobile Local Gateway',
-        version: '1.3.0',
+        version: '1.3.1',
         port: status?.port ?? DEFAULT_GATEWAY_PORT,
         total_requests: status?.totalRequests ?? 0,
         protocols: ['openai', 'anthropic'],

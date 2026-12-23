@@ -2,7 +2,7 @@
   "expo": {
     "name": "WorkBuddy 精简版",
     "slug": "workbuddy-mobile",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "workbuddy",
@@ -28,7 +28,7 @@
         "backgroundColor": "#0B0F19"
       },
       "package": "com.ithtelab.workbuddymanager",
-      "versionCode": 6,
+      "versionCode": 7,
       "usesCleartextTraffic": true
     },
     "web": {

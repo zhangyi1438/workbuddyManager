@@ -88,15 +88,28 @@ export default function LiteHomeScreen() {
   const [selected, setSelected] = useState<Account | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
-  // QR scan sheet
+  // QR / Browser login sheet & zero-power resume auto-detection
   const [qrVisible, setQrVisible] = useState(false);
   const [qrLoading, setQrLoading] = useState(false);
+  const [loginChecking, setLoginChecking] = useState(false);
   const [qrData, setQrData] = useState<AuthStartResult | null>(null);
   const [qrStatus, setQrStatus] = useState<'idle' | 'waiting' | 'success' | 'expired' | 'error'>('idle');
   const [qrMsg, setQrMsg] = useState('');
+  const [hasPendingLogin, setHasPendingLogin] = useState(false);
   const [regionInput, setRegionInput] = useState('');
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const qrContextRef = useRef<{ state: string; realm: 'cn' | 'global'; region?: string } | null>(null);
+  const checkingRef = useRef(false);
+  const qrVisibleRef = useRef(false);
+  const qrContextRef = useRef<{
+    state: string;
+    realm: 'cn' | 'global';
+    region?: string;
+    createdAt: number;
+  } | null>(null);
+
+  useEffect(() => {
+    qrVisibleRef.current = qrVisible;
+  }, [qrVisible]);
 
   // Import JSON sheet
   const [importOpen, setImportOpen] = useState(false);
@@ -133,18 +146,92 @@ export default function LiteHomeScreen() {
     }
   }, []);
 
-  // Stop QR polling immediately if app enters background (power saving)
+  const clearPendingLogin = useCallback(() => {
+    stopPolling();
+    qrContextRef.current = null;
+    setHasPendingLogin(false);
+  }, [stopPolling]);
+
+  const checkLoginOnce = useCallback(
+    async (silent = true) => {
+      const ctx = qrContextRef.current;
+      if (!ctx || checkingRef.current) return;
+      if (Date.now() - ctx.createdAt > 900_000) {
+        clearPendingLogin();
+        setQrStatus('expired');
+        setQrMsg('二维码/登录链接已超过 15 分钟有效期，请重新获取');
+        if (!silent) showToast('登录链接已过期，请重新获取', 'warning');
+        return;
+      }
+
+      checkingRef.current = true;
+      if (!silent) setLoginChecking(true);
+      try {
+        const poll = await accountApi.poll(ctx.state, ctx.realm, ctx.region, null);
+        if (poll.status === 'success') {
+          clearPendingLogin();
+          setQrStatus('success');
+          const label = poll.nickname || poll.uid || '账号';
+          setQrMsg(`登录成功：${label}，已自动保存`);
+          setQrVisible(false);
+          showToast(`登录成功：${label}，已自动保存`, 'success');
+          await loadAll();
+        } else if (poll.status === 'expired' || poll.status === 'invalid') {
+          clearPendingLogin();
+          setQrStatus('expired');
+          setQrMsg('二维码/链接已过期，请点击刷新重新生成');
+          if (!silent) showToast('二维码/链接已过期，请重新生成', 'warning');
+        } else if (poll.status === 'realm_mismatch' || poll.status === 'account_mismatch') {
+          clearPendingLogin();
+          setQrStatus('error');
+          const msg =
+            poll.status === 'realm_mismatch'
+              ? `版本不匹配：期望 ${poll.expected}，实际登录为 ${poll.got}`
+              : `账号不匹配：请登录 ${poll.expected_name || poll.expected_uid}`;
+          setQrMsg(msg);
+          if (!silent) showToast(msg, 'danger');
+        } else if (!silent) {
+          showToast('暂未检测到登录完成，请在完成授权后再试', 'info');
+        }
+      } catch {
+        if (!silent) showToast('检测失败，请确认网络正常后重试', 'warning');
+      } finally {
+        checkingRef.current = false;
+        if (!silent) setLoginChecking(false);
+      }
+    },
+    [clearPendingLogin, loadAll, showToast],
+  );
+
+  const startForegroundPolling = useCallback(() => {
+    stopPolling();
+    if (AppState.currentState !== 'active' || !qrContextRef.current) return;
+    pollRef.current = setInterval(() => {
+      if (AppState.currentState !== 'active' || !qrContextRef.current) {
+        stopPolling();
+        return;
+      }
+      checkLoginOnce(true);
+    }, 2500);
+  }, [checkLoginOnce, stopPolling]);
+
+  // Stop polling in background (power saving); auto-check immediately when returning from browser
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState !== 'active') {
         stopPolling();
+      } else if (qrContextRef.current) {
+        checkLoginOnce(false);
+        if (qrVisibleRef.current) {
+          startForegroundPolling();
+        }
       }
     });
     return () => {
       sub.remove();
       stopPolling();
     };
-  }, [stopPolling]);
+  }, [checkLoginOnce, startForegroundPolling, stopPolling]);
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -254,7 +341,7 @@ export default function LiteHomeScreen() {
   };
 
   const startQrFlow = async (reloginUid?: string) => {
-    stopPolling();
+    clearPendingLogin();
     setQrVisible(true);
     setQrLoading(true);
     setQrData(null);
@@ -264,44 +351,14 @@ export default function LiteHomeScreen() {
       const region = realm === 'global' && regionInput.trim() ? regionInput.trim() : undefined;
       const data = await accountApi.start(realm, null, region, undefined, reloginUid);
       setQrData(data);
-      qrContextRef.current = { state: data.state, realm: data.realm, region };
+      qrContextRef.current = { state: data.state, realm: data.realm, region, createdAt: Date.now() };
+      setHasPendingLogin(true);
       setQrStatus('waiting');
-      setQrMsg('请使用微信 / QQ 扫描二维码完成授权');
-
-      pollRef.current = setInterval(async () => {
-        const ctx = qrContextRef.current;
-        if (!ctx) return;
-        try {
-          const poll = await accountApi.poll(ctx.state, ctx.realm, ctx.region, null);
-          if (poll.status === 'success') {
-            stopPolling();
-            qrContextRef.current = null;
-            setQrStatus('success');
-            setQrMsg(`登录成功：${poll.nickname || poll.uid}`);
-            showToast(`账号 ${poll.nickname || poll.uid} 已保存`, 'success');
-            await loadAll();
-          } else if (poll.status === 'expired' || poll.status === 'invalid') {
-            stopPolling();
-            qrContextRef.current = null;
-            setQrStatus('expired');
-            setQrMsg('二维码已过期，请点击刷新重新生成');
-          } else if (poll.status === 'realm_mismatch' || poll.status === 'account_mismatch') {
-            stopPolling();
-            qrContextRef.current = null;
-            setQrStatus('error');
-            setQrMsg(
-              poll.status === 'realm_mismatch'
-                ? `版本不匹配：期望 ${poll.expected}，扫码为 ${poll.got}`
-                : `账号不匹配：请扫描 ${poll.expected_name || poll.expected_uid}`,
-            );
-          }
-        } catch {
-          // ignore transient poll error
-        }
-      }, 3000);
+      setQrMsg('可用微信/QQ 扫码，或复制/直接用浏览器打开登录，完成后切回本 App 将自动登录');
+      startForegroundPolling();
     } catch (e: unknown) {
       setQrStatus('error');
-      setQrMsg(e instanceof Error ? e.message : '生成二维码失败');
+      setQrMsg(e instanceof Error ? e.message : '生成二维码/登录链接失败');
     } finally {
       setQrLoading(false);
     }
@@ -309,7 +366,6 @@ export default function LiteHomeScreen() {
 
   const closeQr = () => {
     stopPolling();
-    qrContextRef.current = null;
     setQrVisible(false);
   };
 
@@ -662,7 +718,7 @@ export default function LiteHomeScreen() {
 
           <View style={[styles.btnRow, { marginTop: 10, marginBottom: 12 }]}>
             <Button
-              title="扫码登录"
+              title="添加账号"
               size="sm"
               icon="qr-code-outline"
               style={{ flex: 1.2 }}
@@ -691,11 +747,49 @@ export default function LiteHomeScreen() {
             />
           </View>
 
+          {hasPendingLogin && !qrVisible && (
+            <View style={[styles.pendingBanner, { backgroundColor: colors.primarySoft, borderColor: colors.primary }]}>
+              <View style={styles.rowBetween}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                  <Ionicons name="time-outline" size={15} color={colors.primary} />
+                  <Text style={{ color: colors.text, fontSize: 12, fontWeight: '600', flex: 1 }}>
+                    等待登录完成 · 切回自动检测
+                  </Text>
+                </View>
+                <TouchableOpacity hitSlop={8} onPress={clearPendingLogin}>
+                  <Ionicons name="close" size={16} color={colors.textMuted} />
+                </TouchableOpacity>
+              </View>
+              <View style={[styles.btnRow, { marginTop: 8 }]}>
+                <Button
+                  title="查看二维码/链接"
+                  size="sm"
+                  variant="soft"
+                  tone="primary"
+                  style={{ flex: 1 }}
+                  onPress={() => {
+                    setQrVisible(true);
+                    startForegroundPolling();
+                  }}
+                />
+                <Button
+                  title={loginChecking ? '检测中...' : '立即检测'}
+                  size="sm"
+                  tone="success"
+                  variant="soft"
+                  loading={loginChecking}
+                  style={{ flex: 1 }}
+                  onPress={() => checkLoginOnce(false)}
+                />
+              </View>
+            </View>
+          )}
+
           {realmAccounts.length === 0 ? (
             <EmptyBox
               icon="person-add-outline"
               title="暂无已登录账号"
-              subtitle="点击上方「扫码登录」使用微信或 QQ 登录"
+              subtitle="点击上方「添加账号」，支持扫码或浏览器打开登录"
             />
           ) : (
             <View style={{ gap: 8 }}>
@@ -749,7 +843,7 @@ export default function LiteHomeScreen() {
         </Card>
 
         <Text style={{ color: colors.textMuted, fontSize: 11, textAlign: 'center', marginTop: 6 }}>
-          WorkBuddy 精简版 v1.3.0 · 本机直连 · 极简低功耗
+          WorkBuddy 精简版 v1.3.1 · 本机直连 · 极简低功耗
         </Text>
       </ScrollView>
 
@@ -866,7 +960,7 @@ export default function LiteHomeScreen() {
                 }
               />
               <Button
-                title="扫码重登"
+                title="重新登录"
                 size="sm"
                 tone="info"
                 variant="soft"
@@ -910,11 +1004,11 @@ export default function LiteHomeScreen() {
         )}
       </SheetModal>
 
-      {/* QR Login Sheet */}
+      {/* Dual-Mode Login Sheet: QR Code + Browser Link + Auto/Manual Check */}
       <SheetModal
         visible={qrVisible}
         onClose={closeQr}
-        title={qrData?.target ? `重新扫码：${qrData.target.nickname}` : `扫码登录（${realm === 'cn' ? '国内版' : '国际版'}）`}
+        title={qrData?.target ? `重新登录：${qrData.target.nickname}` : `扫码 / 浏览器登录（${realm === 'cn' ? '国内版' : '国际版'}）`}
       >
         <View style={{ alignItems: 'center', paddingVertical: 8 }}>
           {realm === 'global' && (
@@ -932,21 +1026,21 @@ export default function LiteHomeScreen() {
           {qrLoading ? (
             <View style={styles.qrPlaceholder}>
               <ActivityIndicator size="large" color={colors.primary} />
-              <Text style={{ color: colors.textSecondary, marginTop: 10 }}>正在生成授权二维码...</Text>
+              <Text style={{ color: colors.textSecondary, marginTop: 10 }}>正在生成授权二维码与登录链接...</Text>
             </View>
           ) : qrData ? (
             <>
               <View style={styles.qrFrame}>
-                <QRCode value={qrData.authUrl} size={210} backgroundColor="#FFFFFF" color="#0F172A" />
+                <QRCode value={qrData.authUrl} size={196} backgroundColor="#FFFFFF" color="#0F172A" />
               </View>
               <Badge
                 label={
                   qrStatus === 'waiting'
-                    ? '等待扫码确认...'
+                    ? '等待扫码或浏览器登录...'
                     : qrStatus === 'success'
                       ? '登录成功'
                       : qrStatus === 'expired'
-                        ? '二维码已过期'
+                        ? '链接已过期'
                         : '授权异常'
                 }
                 tone={
@@ -959,10 +1053,10 @@ export default function LiteHomeScreen() {
                         : 'danger'
                 }
               />
-              <Text style={{ color: colors.textSecondary, fontSize: 13, textAlign: 'center', marginTop: 8 }}>
+              <Text style={{ color: colors.textSecondary, fontSize: 12, textAlign: 'center', marginTop: 8, lineHeight: 18 }}>
                 {qrMsg}
               </Text>
-              <View style={{ flexDirection: 'row', gap: 10, width: '100%', marginTop: 16 }}>
+              <View style={{ flexDirection: 'row', gap: 10, width: '100%', marginTop: 14 }}>
                 <Button
                   title="复制链接"
                   variant="soft"
@@ -971,11 +1065,11 @@ export default function LiteHomeScreen() {
                   style={{ flex: 1 }}
                   onPress={async () => {
                     await Clipboard.setStringAsync(qrData.authUrl);
-                    showToast('已复制授权链接', 'success');
+                    showToast('已复制登录链接，可发到微信/QQ或浏览器打开', 'success');
                   }}
                 />
                 <Button
-                  title="直接打开"
+                  title="直接打开浏览器"
                   variant="soft"
                   tone="primary"
                   icon="open-outline"
@@ -984,17 +1078,25 @@ export default function LiteHomeScreen() {
                 />
               </View>
               <Button
-                title="刷新二维码"
+                title={loginChecking ? '检测中...' : '我已登录，立即检测'}
+                tone="success"
+                icon="checkmark-circle-outline"
+                loading={loginChecking}
+                style={{ width: '100%', marginTop: 8 }}
+                onPress={() => checkLoginOnce(false)}
+              />
+              <Button
+                title="刷新二维码 / 链接"
                 variant="outline"
                 tone="muted"
                 icon="refresh-outline"
-                style={{ width: '100%', marginTop: 10 }}
+                style={{ width: '100%', marginTop: 8 }}
                 onPress={() => startQrFlow(qrData.target?.uid)}
               />
             </>
           ) : (
             <View style={styles.qrPlaceholder}>
-              <Text style={{ color: colors.danger, textAlign: 'center' }}>{qrMsg || '生成二维码失败'}</Text>
+              <Text style={{ color: colors.danger, textAlign: 'center' }}>{qrMsg || '未能获取登录信息'}</Text>
               <Button title="重试" onPress={() => startQrFlow()} style={{ marginTop: 12 }} />
             </View>
           )}
@@ -1098,6 +1200,7 @@ const styles = StyleSheet.create({
   detailCol: { flex: 1, alignItems: 'center' },
   actionGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   actionHalf: { width: '48.5%' },
+  pendingBanner: { borderRadius: 12, borderWidth: 1, padding: 10, marginBottom: 10 },
   qrPlaceholder: { height: 220, alignItems: 'center', justifyContent: 'center', width: '100%' },
-  qrFrame: { padding: 16, backgroundColor: '#FFFFFF', borderRadius: 18, marginBottom: 14 },
+  qrFrame: { padding: 14, backgroundColor: '#FFFFFF', borderRadius: 18, marginBottom: 12 },
 });

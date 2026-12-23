@@ -135,7 +135,7 @@ const FALLBACK_CATALOG_MODELS: CatalogModel[] = [
     context_length: 200_000,
     max_output_tokens: 64_000,
     efforts: ['low', 'medium', 'high', 'max'],
-    description: '编程与复杂 Agent 任务首选（扫码添加账号后可拉取实时目录）',
+    description: '编程与复杂 Agent 任务首选（扫码或浏览器登录账号后可拉取实时目录）',
     credits: 'x1.0',
     vendor: 'anthropic',
     is_default: true,
@@ -305,8 +305,8 @@ class LocalStandaloneEngine {
     const payload = JSON.stringify(key);
     await Promise.all([
       nativeSavePersistentValue(AUTO_KEY_PERSIST_KEY, payload).catch(() => false),
-      secureSet(AUTO_KEY_PERSIST_KEY, payload).catch(() => {}),
-      AsyncStorage.setItem(AUTO_KEY_PERSIST_KEY, payload).catch(() => {}),
+      secureSet(AUTO_KEY_PERSIST_KEY, payload).catch(() => { }),
+      AsyncStorage.setItem(AUTO_KEY_PERSIST_KEY, payload).catch(() => { }),
     ]);
   }
 
@@ -408,7 +408,7 @@ class LocalStandaloneEngine {
       const accountsJson = JSON.stringify(this.db.accounts);
       await Promise.all([
         nativeSavePersistentValue(ACCOUNTS_BACKUP_KEY, accountsJson).catch(() => false),
-        AsyncStorage.setItem(ACCOUNTS_BACKUP_KEY, accountsJson).catch(() => {}),
+        AsyncStorage.setItem(ACCOUNTS_BACKUP_KEY, accountsJson).catch(() => { }),
       ]);
     } catch {
       // ignore backup error
@@ -632,12 +632,12 @@ class LocalStandaloneEngine {
       realm: res.realm,
       target: targetAcc
         ? {
-            uid: targetAcc.uid,
-            nickname: targetAcc.nickname,
-            realm: targetAcc.realm,
-            file: targetAcc.file,
-            panel_disabled: !!targetAcc.manual_disabled,
-          }
+          uid: targetAcc.uid,
+          nickname: targetAcc.nickname,
+          realm: targetAcc.realm,
+          file: targetAcc.file,
+          panel_disabled: !!targetAcc.manual_disabled,
+        }
         : undefined,
     };
   }
@@ -696,7 +696,7 @@ class LocalStandaloneEngine {
           baseRec.checkin_today = nowSec();
           await this.persist();
         }
-      }).catch(() => {});
+      }).catch(() => { });
     }
     tencentFetchCredits(baseRec).then(async (cr) => {
       if (cr.ok) {
@@ -704,7 +704,7 @@ class LocalStandaloneEngine {
         baseRec.expiries = cr.expiries;
         await this.persist();
       }
-    }).catch(() => {});
+    }).catch(() => { });
 
     return {
       status: 'success',
@@ -1000,7 +1000,7 @@ class LocalStandaloneEngine {
     return this.buildCatalogResponse(
       FALLBACK_CATALOG_MODELS,
       'upstream',
-      alive.length === 0 ? '内置默认目录（请先在「账号池」扫码或导入账号）' : '内置回退目录（直连拉取失败）',
+      alive.length === 0 ? '内置默认目录（请先在主界面点击「添加账号」扫码或浏览器登录，或导入账号）' : '内置回退目录（直连拉取失败）',
       'builtin',
       false,
       0,
@@ -1066,7 +1066,7 @@ class LocalStandaloneEngine {
 
     if (candidates.length === 0) {
       throw new Error(
-        `本机 ${body.realm === 'cn' ? '国内版' : '国际版'} 账号池暂无可用健康账号，请先前往「账号池」扫码添加或导入账号 JSON`,
+        `本机 ${body.realm === 'cn' ? '国内版' : '国际版'} 账号池暂无可用健康账号，请先在主界面点击「添加账号」扫码或浏览器登录，或导入账号 JSON`,
       );
     }
 
@@ -1152,13 +1152,13 @@ class LocalStandaloneEngine {
     const proto = req.protocol || 'chat';
     const toolNames = Array.isArray(req.tools)
       ? req.tools
-          .map((t) => {
-            if (!t || typeof t !== 'object') return '';
-            const obj = t as Record<string, unknown>;
-            const fn = obj.function as Record<string, unknown> | undefined;
-            return String(fn?.name || obj.name || '');
-          })
-          .filter(Boolean)
+        .map((t) => {
+          if (!t || typeof t !== 'object') return '';
+          const obj = t as Record<string, unknown>;
+          const fn = obj.function as Record<string, unknown> | undefined;
+          return String(fn?.name || obj.name || '');
+        })
+        .filter(Boolean)
       : [];
     const reconTools = (res.toolCalls || []).map((tc) => ({
       id: tc.id,
@@ -2303,7 +2303,7 @@ class LocalStandaloneEngine {
         ok: false,
         status: 503,
         code: 'no_healthy_account',
-        error: `${realmLabel}账号池暂无可用健康账号，请先在 WorkBuddy App「账号池」扫码添加或导入账号`,
+        error: `${realmLabel}账号池暂无可用健康账号，请先在主界面点击「添加账号」扫码或浏览器登录，或导入账号`,
       };
     }
 
@@ -2327,10 +2327,10 @@ class LocalStandaloneEngine {
         response_format: opts.response_format,
         onStreamOpen: opts.stream
           ? () => {
-              localOpened = true;
-              streamStarted = true;
-              opts.onStreamOpen?.();
-            }
+            localOpened = true;
+            streamStarted = true;
+            opts.onStreamOpen?.();
+          }
           : undefined,
         onDelta: opts.stream ? opts.onDelta : undefined,
       });
