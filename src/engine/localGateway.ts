@@ -18,12 +18,24 @@ interface NativeGatewayModuleSpec {
   startServer(port: number, hostHint: string): Promise<NativeGatewayStatus>;
   stopServer(): Promise<NativeGatewayStatus>;
   getStatus(): Promise<NativeGatewayStatus>;
+  getBatteryOptimizationStatus(): Promise<BatteryOptimizationStatus>;
+  requestIgnoreBatteryOptimizations(): Promise<boolean>;
+  openAppSettings(): Promise<boolean>;
+  savePersistentValue(key: string, value: string): Promise<boolean>;
+  getPersistentValue(key: string): Promise<string | null>;
+  scheduleDailyCheckin(enabled: boolean, hour: number): Promise<boolean>;
   sendResponse(requestId: string, statusCode: number, headersJson: string | null, body: string): void;
   startStream(requestId: string, statusCode: number, headersJson: string | null): void;
   writeStreamChunk(requestId: string, chunk: string): void;
   endStream(requestId: string): void;
   addListener(eventName: string): void;
   removeListeners(count: number): void;
+}
+
+export interface BatteryOptimizationStatus {
+  ignoringBatteryOptimizations: boolean;
+  manufacturer: string;
+  sdkInt: number;
 }
 
 interface NativeGatewayStatus {
@@ -899,7 +911,7 @@ async function handleIncomingRequest(req: IncomingGatewayRequest): Promise<void>
         ...health,
         status: 'ok',
         service: 'WorkBuddy Mobile Local Gateway',
-        version: '1.2.0',
+        version: '1.3.0',
         port: status?.port ?? DEFAULT_GATEWAY_PORT,
         total_requests: status?.totalRequests ?? 0,
         protocols: ['openai', 'anthropic'],
@@ -911,6 +923,7 @@ async function handleIncomingRequest(req: IncomingGatewayRequest): Promise<void>
 
     // 2. OpenAI & Anthropic GET /v1/models
     if (method === 'GET' && (rawPath === '/v1/models' || rawPath === '/models')) {
+      localEngine.maybeRunDailyAutoCheckin(false).catch(() => {});
       const apiKey = extractApiKey(headers);
       const res = await localEngine.gatewayListModels(apiKey || undefined);
       if (!res.ok) {
@@ -926,6 +939,7 @@ async function handleIncomingRequest(req: IncomingGatewayRequest): Promise<void>
 
     // 3. OpenAI POST /v1/chat/completions
     if (method === 'POST' && (rawPath === '/v1/chat/completions' || rawPath === '/chat/completions')) {
+      localEngine.maybeRunDailyAutoCheckin(false).catch(() => {});
       await handleOpenAiChatCompletions(req, headers, () => {
         streamWasOpened = true;
       });
@@ -941,6 +955,7 @@ async function handleIncomingRequest(req: IncomingGatewayRequest): Promise<void>
 
     // 5. Anthropic POST /v1/messages
     if (method === 'POST' && (rawPath === '/v1/messages' || rawPath === '/messages')) {
+      localEngine.maybeRunDailyAutoCheckin(false).catch(() => {});
       await handleAnthropicMessages(req, headers, () => {
         streamWasOpened = true;
       });
@@ -980,6 +995,64 @@ export function ensureGatewayListener(): void {
 
 export function isLocalGatewaySupported(): boolean {
   return Boolean(nativeMod);
+}
+
+export {
+  nativeSavePersistentValue,
+  nativeGetPersistentValue,
+  scheduleNativeDailyCheckin,
+} from './nativePrefs';
+
+export async function getBatteryOptimizationStatus(): Promise<BatteryOptimizationStatus> {
+  if (!nativeMod || typeof nativeMod.getBatteryOptimizationStatus !== 'function') {
+    return {
+      ignoringBatteryOptimizations: false,
+      manufacturer: '',
+      sdkInt: 0,
+    };
+  }
+  try {
+    return await nativeMod.getBatteryOptimizationStatus();
+  } catch {
+    return {
+      ignoringBatteryOptimizations: false,
+      manufacturer: '',
+      sdkInt: 0,
+    };
+  }
+}
+
+export async function requestIgnoreBatteryOptimizations(): Promise<boolean> {
+  if (!nativeMod || typeof nativeMod.requestIgnoreBatteryOptimizations !== 'function') {
+    return false;
+  }
+  try {
+    return await nativeMod.requestIgnoreBatteryOptimizations();
+  } catch {
+    return false;
+  }
+}
+
+export async function openAppSettings(): Promise<boolean> {
+  if (!nativeMod || typeof nativeMod.openAppSettings !== 'function') {
+    return false;
+  }
+  try {
+    return await nativeMod.openAppSettings();
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeDailyCheckinTick(listener: () => void): () => void {
+  if (!nativeMod) return () => {};
+  const emitter = new NativeEventEmitter(nativeMod);
+  const sub = emitter.addListener('LocalDailyCheckinTick', () => {
+    listener();
+  });
+  return () => {
+    sub.remove();
+  };
 }
 
 export async function startLocalGateway(port: number, hostHint = '127.0.0.1'): Promise<LocalGatewayState> {

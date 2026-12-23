@@ -13,6 +13,8 @@ const GATEWAY_PERMISSIONS = [
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
   'android.permission.POST_NOTIFICATIONS',
+  'android.permission.RECEIVE_BOOT_COMPLETED',
+  'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
 ];
 
 function ensurePermissionsAndService(androidManifest) {
@@ -33,15 +35,59 @@ function ensurePermissionsAndService(androidManifest) {
   if (app) {
     app.$ = app.$ || {};
     app.$['android:usesCleartextTraffic'] = 'true';
+
+    // Service: keep running when app task is swiped away from recents
     app.service = app.service || [];
     const svcName = '.gateway.LocalGatewayService';
-    const hasSvc = app.service.some((s) => s?.$?.['android:name'] === svcName);
-    if (!hasSvc) {
+    const existingSvc = app.service.find((s) => s?.$?.['android:name'] === svcName);
+    if (existingSvc) {
+      existingSvc.$ = {
+        ...existingSvc.$,
+        'android:name': svcName,
+        'android:exported': 'false',
+        'android:stopWithTask': 'false',
+        'android:foregroundServiceType': 'dataSync',
+      };
+    } else {
       app.service.push({
         $: {
           'android:name': svcName,
           'android:exported': 'false',
+          'android:stopWithTask': 'false',
           'android:foregroundServiceType': 'dataSync',
+        },
+      });
+    }
+
+    // Receivers: boot/package-replace recovery & low-power daily check-in alarm
+    app.receiver = app.receiver || [];
+    const bootReceiverName = '.gateway.GatewayBootReceiver';
+    if (!app.receiver.some((r) => r?.$?.['android:name'] === bootReceiverName)) {
+      app.receiver.push({
+        $: {
+          'android:name': bootReceiverName,
+          'android:enabled': 'true',
+          'android:exported': 'true',
+        },
+        'intent-filter': [
+          {
+            action: [
+              { $: { 'android:name': 'android.intent.action.BOOT_COMPLETED' } },
+              { $: { 'android:name': 'android.intent.action.MY_PACKAGE_REPLACED' } },
+              { $: { 'android:name': 'android.intent.action.QUICKBOOT_POWERON' } },
+            ],
+          },
+        ],
+      });
+    }
+
+    const checkinReceiverName = '.gateway.DailyCheckinReceiver';
+    if (!app.receiver.some((r) => r?.$?.['android:name'] === checkinReceiverName)) {
+      app.receiver.push({
+        $: {
+          'android:name': checkinReceiverName,
+          'android:enabled': 'true',
+          'android:exported': 'false',
         },
       });
     }
@@ -94,6 +140,71 @@ function patchMainApplication(contents, packageName) {
   return out;
 }
 
+function buildPrefsKt(packageName) {
+  return `package ${packageName}.gateway
+
+import android.content.Context
+import android.content.SharedPreferences
+
+/**
+ * Synchronous persistent storage backed by SharedPreferences using commit()
+ * so API keys, accounts backup, and gateway settings survive app force-stop
+ * and device reboot reliably.
+ */
+object LocalGatewayPrefs {
+    private const val PREFS_NAME = "workbuddy_persistent_prefs"
+    private const val KEY_GATEWAY_ENABLED = "gateway_enabled"
+    private const val KEY_GATEWAY_PORT = "gateway_port"
+    private const val KEY_GATEWAY_HOST = "gateway_host"
+    private const val KEY_DAILY_CHECKIN_ENABLED = "daily_checkin_enabled"
+    private const val KEY_DAILY_CHECKIN_HOUR = "daily_checkin_hour"
+    private const val KEY_VALUE_PREFIX = "kv_"
+
+    private fun prefs(ctx: Context): SharedPreferences =
+        ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getGatewayEnabled(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_GATEWAY_ENABLED, true)
+
+    fun setGatewayEnabled(ctx: Context, enabled: Boolean): Boolean =
+        prefs(ctx).edit().putBoolean(KEY_GATEWAY_ENABLED, enabled).commit()
+
+    fun getGatewayPort(ctx: Context): Int =
+        prefs(ctx).getInt(KEY_GATEWAY_PORT, 7864)
+
+    fun setGatewayPort(ctx: Context, port: Int): Boolean =
+        prefs(ctx).edit().putInt(KEY_GATEWAY_PORT, port).commit()
+
+    fun getGatewayHost(ctx: Context): String =
+        prefs(ctx).getString(KEY_GATEWAY_HOST, "127.0.0.1") ?: "127.0.0.1"
+
+    fun setGatewayHost(ctx: Context, host: String): Boolean =
+        prefs(ctx).edit().putString(KEY_GATEWAY_HOST, host.ifBlank { "127.0.0.1" }).commit()
+
+    fun getDailyCheckinEnabled(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_DAILY_CHECKIN_ENABLED, true)
+
+    fun setDailyCheckinEnabled(ctx: Context, enabled: Boolean): Boolean =
+        prefs(ctx).edit().putBoolean(KEY_DAILY_CHECKIN_ENABLED, enabled).commit()
+
+    fun getDailyCheckinHour(ctx: Context): Int =
+        prefs(ctx).getInt(KEY_DAILY_CHECKIN_HOUR, 8)
+
+    fun setDailyCheckinHour(ctx: Context, hour: Int): Boolean =
+        prefs(ctx).edit().putInt(KEY_DAILY_CHECKIN_HOUR, hour.coerceIn(0, 23)).commit()
+
+    fun getValue(ctx: Context, key: String): String? =
+        prefs(ctx).getString(KEY_VALUE_PREFIX + key, null)
+
+    fun setValue(ctx: Context, key: String, value: String): Boolean =
+        prefs(ctx).edit().putString(KEY_VALUE_PREFIX + key, value).commit()
+
+    fun removeValue(ctx: Context, key: String): Boolean =
+        prefs(ctx).edit().remove(KEY_VALUE_PREFIX + key).commit()
+}
+`;
+}
+
 function buildHttpServerKt(packageName) {
   return `package ${packageName}.gateway
 
@@ -111,7 +222,9 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -297,14 +410,35 @@ class LocalGatewayHttpServer {
         startedAtMs = System.currentTimeMillis()
         running.set(true)
 
-        val pool = Executors.newFixedThreadPool(16)
+        // Low-power elastic pool: shrinks to 0 idle worker threads after 45s
+        val pool = ThreadPoolExecutor(
+            1, 6, 45L, TimeUnit.SECONDS,
+            LinkedBlockingQueue(64),
+            ThreadPoolExecutor.AbortPolicy()
+        ).apply { allowCoreThreadTimeOut(true) }
         workerPool = pool
 
         val thread = Thread({
             while (running.get()) {
                 try {
                     val client = sock.accept()
-                    pool.execute { handleClient(client) }
+                    try {
+                        pool.execute { handleClient(client) }
+                    } catch (_: RejectedExecutionException) {
+                        try {
+                            PendingHttpResponse(client.getOutputStream()).sendFull(
+                                503,
+                                emptyMap(),
+                                "{\\"error\\":{\\"message\\":\\"Gateway busy, please retry\\",\\"type\\":\\"server_error\\"}}"
+                            )
+                        } catch (_: Throwable) {
+                        } finally {
+                            try {
+                                client.close()
+                            } catch (_: IOException) {
+                            }
+                        }
+                    }
                 } catch (_: IOException) {
                     if (!running.get()) break
                 }
@@ -542,7 +676,6 @@ class LocalGatewayHttpServer {
                 val hex = (if (semi >= 0) sizeLine.substring(0, semi) else sizeLine).trim()
                 val chunkSize = hex.toIntOrNull(16) ?: break
                 if (chunkSize <= 0) {
-                    // consume trailing CRLF / trailer headers
                     readAsciiLine(input, 1024)
                     break
                 }
@@ -556,7 +689,6 @@ class LocalGatewayHttpServer {
                     }
                     remaining -= read
                 }
-                // consume CRLF after chunk
                 readAsciiLine(input, 64)
             }
             return out.toString(StandardCharsets.UTF_8.name())
@@ -583,6 +715,7 @@ class LocalGatewayHttpServer {
 function buildServiceKt(packageName) {
   return `package ${packageName}.gateway
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -593,13 +726,16 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 
 class LocalGatewayService : Service() {
     companion object {
         const val CHANNEL_ID = "workbuddy_local_gateway"
         const val NOTIFICATION_ID = 7864
+        const val RESTORE_REQUEST_CODE = 7866
         const val ACTION_START = "com.ithtelab.workbuddymanager.gateway.START"
         const val ACTION_STOP = "com.ithtelab.workbuddymanager.gateway.STOP"
+        const val ACTION_RESTORE = "com.ithtelab.workbuddymanager.gateway.RESTORE"
         const val EXTRA_PORT = "port"
         const val EXTRA_HOST = "host"
     }
@@ -621,8 +757,21 @@ class LocalGatewayService : Service() {
             return START_NOT_STICKY
         }
 
-        val port = intent?.getIntExtra(EXTRA_PORT, 7864) ?: 7864
-        val host = intent?.getStringExtra(EXTRA_HOST).orEmpty().ifBlank { "127.0.0.1" }
+        val action = intent?.action
+        if (action != ACTION_START && !LocalGatewayPrefs.getGatewayEnabled(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val savedPort = LocalGatewayPrefs.getGatewayPort(this)
+        val savedHost = LocalGatewayPrefs.getGatewayHost(this)
+        val port = intent?.getIntExtra(EXTRA_PORT, savedPort) ?: savedPort
+        val host = intent?.getStringExtra(EXTRA_HOST).orEmpty().ifBlank { savedHost }
+
+        if (action == ACTION_START) {
+            LocalGatewayPrefs.setGatewayPort(this, port)
+            LocalGatewayPrefs.setGatewayHost(this, host)
+        }
 
         try {
             ensureChannel()
@@ -635,7 +784,46 @@ class LocalGatewayService : Service() {
         } catch (_: Throwable) {
             // Do not crash if system restricts foreground notification
         }
+
+        LocalGatewayModule.ensureServerStarted(port)
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (!LocalGatewayPrefs.getGatewayEnabled(this)) return
+        try {
+            val restoreIntent = Intent(applicationContext, LocalGatewayService::class.java).apply {
+                action = ACTION_RESTORE
+                putExtra(EXTRA_PORT, LocalGatewayPrefs.getGatewayPort(applicationContext))
+                putExtra(EXTRA_HOST, LocalGatewayPrefs.getGatewayHost(applicationContext))
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+            } else {
+                PendingIntent.FLAG_ONE_SHOT
+            }
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(
+                    applicationContext,
+                    RESTORE_REQUEST_CODE,
+                    restoreIntent,
+                    flags
+                )
+            } else {
+                PendingIntent.getService(
+                    applicationContext,
+                    RESTORE_REQUEST_CODE,
+                    restoreIntent,
+                    flags
+                )
+            }
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            // Use non-wakeup ELAPSED_REALTIME to save battery
+            am?.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + 3_000L, pi)
+        } catch (_: Throwable) {
+            // Ignore ROM restrictions gracefully
+        }
     }
 
     private fun ensureChannel() {
@@ -645,10 +833,12 @@ class LocalGatewayService : Service() {
             if (existing == null) {
                 val ch = NotificationChannel(
                     CHANNEL_ID,
-                    "WorkBuddy 本地网关服务",
+                    "WorkBuddy 精简版后台服务",
                     NotificationManager.IMPORTANCE_LOW
                 )
-                ch.description = "保持手机端 OpenAI 兼容 HTTP 网关在后台可访问"
+                ch.description = "保持本地网关与每日自动签到在后台低功耗运行"
+                ch.setSound(null, null)
+                ch.enableVibration(false)
                 ch.setShowBadge(false)
                 nm.createNotificationChannel(ch)
             }
@@ -677,10 +867,11 @@ class LocalGatewayService : Service() {
 
         val iconRes = if (applicationInfo.icon != 0) applicationInfo.icon else android.R.drawable.stat_sys_upload_done
         builder
-            .setContentTitle("WorkBuddy 本地网关运行中")
-            .setContentText("监听 http://$host:$port/v1 · 127.0.0.1:$port")
+            .setContentTitle("WorkBuddy 精简版后台运行中")
+            .setContentText("本地网关 :$port · 低功耗保活已开启")
             .setSmallIcon(iconRes)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
         if (pi != null) {
             builder.setContentIntent(pi)
         }
@@ -690,11 +881,125 @@ class LocalGatewayService : Service() {
 `;
 }
 
+function buildBootReceiverKt(packageName) {
+  return `package ${packageName}.gateway
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+
+class GatewayBootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val action = intent?.action ?: return
+        if (
+            action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED &&
+            action != "android.intent.action.QUICKBOOT_POWERON"
+        ) {
+            return
+        }
+
+        try {
+            DailyCheckinReceiver.schedule(
+                context,
+                LocalGatewayPrefs.getDailyCheckinEnabled(context),
+                LocalGatewayPrefs.getDailyCheckinHour(context)
+            )
+        } catch (_: Throwable) {
+        }
+
+        if (!LocalGatewayPrefs.getGatewayEnabled(context)) return
+
+        try {
+            val svcIntent = Intent(context, LocalGatewayService::class.java).apply {
+                this.action = LocalGatewayService.ACTION_RESTORE
+                putExtra(LocalGatewayService.EXTRA_PORT, LocalGatewayPrefs.getGatewayPort(context))
+                putExtra(LocalGatewayService.EXTRA_HOST, LocalGatewayPrefs.getGatewayHost(context))
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(svcIntent)
+            } else {
+                context.startService(svcIntent)
+            }
+        } catch (_: Throwable) {
+            // Android 14/15 may block FGS start on boot in some states; avoid crashing
+        }
+    }
+}
+`;
+}
+
+function buildDailyCheckinReceiverKt(packageName) {
+  return `package ${packageName}.gateway
+
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import java.util.Calendar
+
+class DailyCheckinReceiver : BroadcastReceiver() {
+    companion object {
+        const val ACTION_DAILY_CHECKIN = "com.ithtelab.workbuddymanager.gateway.DAILY_CHECKIN"
+        const val REQUEST_CODE = 7865
+
+        fun schedule(context: Context, enabled: Boolean, hour: Int) {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val intent = Intent(context, DailyCheckinReceiver::class.java).apply {
+                action = ACTION_DAILY_CHECKIN
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pi = PendingIntent.getBroadcast(context, REQUEST_CODE, intent, flags)
+
+            if (!enabled) {
+                am.cancel(pi)
+                return
+            }
+
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
+                set(Calendar.MINUTE, 5)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+                if (timeInMillis <= System.currentTimeMillis()) {
+                    add(Calendar.DAY_OF_YEAR, 1)
+                }
+            }
+
+            // Use non-wakeup RTC inexact repeating alarm so Android batches it with minimal battery drain
+            am.setInexactRepeating(
+                AlarmManager.RTC,
+                cal.timeInMillis,
+                AlarmManager.INTERVAL_DAY,
+                pi
+            )
+        }
+    }
+
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != ACTION_DAILY_CHECKIN) return
+        LocalGatewayModule.emitDailyCheckinTick()
+    }
+}
+`;
+}
+
 function buildModuleKt(packageName) {
   return `package ${packageName}.gateway
 
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -708,6 +1013,26 @@ class LocalGatewayModule(private val reactCtx: ReactApplicationContext) : ReactC
         private val sharedServer = LocalGatewayHttpServer()
         @Volatile
         private var activeContext: ReactApplicationContext? = null
+
+        fun ensureServerStarted(port: Int) {
+            try {
+                if (!sharedServer.isRunning() || sharedServer.getPort() != port) {
+                    sharedServer.start(port)
+                }
+            } catch (_: Throwable) {
+                // Keep service alive even if port is temporarily busy
+            }
+        }
+
+        fun emitDailyCheckinTick() {
+            val ctx = activeContext ?: return
+            if (!ctx.hasActiveReactInstance()) return
+            try {
+                ctx.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("LocalDailyCheckinTick", Arguments.createMap())
+            } catch (_: Throwable) {
+            }
+        }
 
         private fun emitRequestToJs(req: IncomingHttpRequest) {
             val ctx = activeContext ?: return
@@ -750,6 +1075,9 @@ class LocalGatewayModule(private val reactCtx: ReactApplicationContext) : ReactC
         try {
             activeContext = reactCtx
             sharedServer.setRequestHandler { req -> emitRequestToJs(req) }
+            LocalGatewayPrefs.setGatewayEnabled(reactCtx, true)
+            LocalGatewayPrefs.setGatewayPort(reactCtx, port)
+            LocalGatewayPrefs.setGatewayHost(reactCtx, hostHint)
             sharedServer.start(port)
             startKeepAliveService(port, hostHint)
             promise.resolve(buildStatusMap())
@@ -761,6 +1089,7 @@ class LocalGatewayModule(private val reactCtx: ReactApplicationContext) : ReactC
     @ReactMethod
     fun stopServer(promise: Promise) {
         try {
+            LocalGatewayPrefs.setGatewayEnabled(reactCtx, false)
             sharedServer.stop()
             stopKeepAliveService()
             promise.resolve(buildStatusMap())
@@ -772,6 +1101,97 @@ class LocalGatewayModule(private val reactCtx: ReactApplicationContext) : ReactC
     @ReactMethod
     fun getStatus(promise: Promise) {
         promise.resolve(buildStatusMap())
+    }
+
+    @ReactMethod
+    fun getBatteryOptimizationStatus(promise: Promise) {
+        try {
+            val ignoring = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val pm = reactCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.isIgnoringBatteryOptimizations(reactCtx.packageName) ?: false
+            } else {
+                true
+            }
+            val map = Arguments.createMap().apply {
+                putBoolean("ignoringBatteryOptimizations", ignoring)
+                putString("manufacturer", Build.MANUFACTURER ?: "")
+                putInt("sdkInt", Build.VERSION.SDK_INT)
+            }
+            promise.resolve(map)
+        } catch (t: Throwable) {
+            promise.reject("BATTERY_STATUS_ERROR", t.message ?: "读取电池优化状态失败", t)
+        }
+    }
+
+    @ReactMethod
+    fun requestIgnoreBatteryOptimizations(promise: Promise) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:" + reactCtx.packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                try {
+                    reactCtx.startActivity(intent)
+                    promise.resolve(true)
+                    return
+                } catch (_: Throwable) {
+                    val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    reactCtx.startActivity(fallback)
+                    promise.resolve(true)
+                    return
+                }
+            }
+            promise.resolve(false)
+        } catch (t: Throwable) {
+            promise.reject("BATTERY_REQ_ERROR", t.message ?: "无法打开电池优化设置", t)
+        }
+    }
+
+    @ReactMethod
+    fun openAppSettings(promise: Promise) {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", reactCtx.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            reactCtx.startActivity(intent)
+            promise.resolve(true)
+        } catch (t: Throwable) {
+            promise.reject("OPEN_SETTINGS_ERROR", t.message ?: "无法打开应用设置", t)
+        }
+    }
+
+    @ReactMethod
+    fun savePersistentValue(key: String, value: String, promise: Promise) {
+        try {
+            promise.resolve(LocalGatewayPrefs.setValue(reactCtx, key, value))
+        } catch (t: Throwable) {
+            promise.resolve(false)
+        }
+    }
+
+    @ReactMethod
+    fun getPersistentValue(key: String, promise: Promise) {
+        try {
+            promise.resolve(LocalGatewayPrefs.getValue(reactCtx, key))
+        } catch (t: Throwable) {
+            promise.resolve(null)
+        }
+    }
+
+    @ReactMethod
+    fun scheduleDailyCheckin(enabled: Boolean, hour: Int, promise: Promise) {
+        try {
+            LocalGatewayPrefs.setDailyCheckinEnabled(reactCtx, enabled)
+            LocalGatewayPrefs.setDailyCheckinHour(reactCtx, hour)
+            DailyCheckinReceiver.schedule(reactCtx, enabled, hour)
+            promise.resolve(true)
+        } catch (t: Throwable) {
+            promise.resolve(false)
+        }
     }
 
     @ReactMethod
@@ -880,8 +1300,11 @@ module.exports = function withLocalGateway(config) {
       const pkgPath = packageName.replace(/\./g, path.sep);
       const targetDir = path.join(projectRoot, 'app', 'src', 'main', 'java', pkgPath, 'gateway');
       fs.mkdirSync(targetDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, 'LocalGatewayPrefs.kt'), buildPrefsKt(packageName), 'utf8');
       fs.writeFileSync(path.join(targetDir, 'LocalGatewayHttpServer.kt'), buildHttpServerKt(packageName), 'utf8');
       fs.writeFileSync(path.join(targetDir, 'LocalGatewayService.kt'), buildServiceKt(packageName), 'utf8');
+      fs.writeFileSync(path.join(targetDir, 'GatewayBootReceiver.kt'), buildBootReceiverKt(packageName), 'utf8');
+      fs.writeFileSync(path.join(targetDir, 'DailyCheckinReceiver.kt'), buildDailyCheckinReceiverKt(packageName), 'utf8');
       fs.writeFileSync(path.join(targetDir, 'LocalGatewayModule.kt'), buildModuleKt(packageName), 'utf8');
       fs.writeFileSync(path.join(targetDir, 'LocalGatewayPackage.kt'), buildPackageKt(packageName), 'utf8');
       return cfg;

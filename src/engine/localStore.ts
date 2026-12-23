@@ -3,6 +3,12 @@
  * Runs 100% locally on the phone — zero PC or remote server required.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { secureGet, secureSet } from '@/utils/storage';
+import {
+  nativeGetPersistentValue,
+  nativeSavePersistentValue,
+  scheduleNativeDailyCheckin,
+} from './nativePrefs';
 import type {
   Account,
   AccountRiskEvent,
@@ -75,6 +81,17 @@ import {
 } from './tencent';
 
 const STORAGE_KEY = 'wb_mobile_standalone_db_v1';
+const AUTO_KEY_PERSIST_KEY = 'wb_lite_auto_api_key_v1';
+const ACCOUNTS_BACKUP_KEY = 'wb_lite_accounts_backup_v1';
+
+export interface DailyCheckinStatus {
+  enabled: boolean;
+  hour: number;
+  lastRunDate: string;
+  checkedInCount: number;
+  eligibleCount: number;
+  lastMessage: string;
+}
 
 export interface StandaloneDB {
   accounts: StoredAccountAuth[];
@@ -245,7 +262,7 @@ function createEmptyDB(): StandaloneDB {
       admin: { enabled: true },
       global: { enabled: true },
     },
-    tapEnabled: true,
+    tapEnabled: false,
     tapSessions: [],
     tapTurns: {},
     cachedCatalog: {},
@@ -256,6 +273,105 @@ function createEmptyDB(): StandaloneDB {
 class LocalStandaloneEngine {
   private db: StandaloneDB | null = null;
   private initPromise: Promise<StandaloneDB> | null = null;
+  private autoCheckinPromise: Promise<{
+    ran: boolean;
+    succeeded: number;
+    already: number;
+    skipped: number;
+    message: string;
+  }> | null = null;
+  private lastCheckinMessage = '';
+
+  private trimForLowPower(db: StandaloneDB): void {
+    db.tapEnabled = false;
+    if (db.tapSessions.length > 0) db.tapSessions = [];
+    if (Object.keys(db.tapTurns).length > 0) db.tapTurns = {};
+    if (db.requestLogs.length > 30) db.requestLogs.length = 30;
+    if (db.checkinLogs.length > 30) db.checkinLogs.length = 30;
+    if (db.auditLogs.length > 20) db.auditLogs.length = 20;
+    if (db.taskLogs.length > 30) db.taskLogs.length = 30;
+  }
+
+  private generateRawAutoKey(): string {
+    const chars = '0123456789abcdef';
+    let out = '';
+    for (let i = 0; i < 24; i += 1) {
+      out += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return `wbk_auto_${out}`;
+  }
+
+  private async persistAutoKeyToAllStores(key: ApiKey): Promise<void> {
+    const payload = JSON.stringify(key);
+    await Promise.all([
+      nativeSavePersistentValue(AUTO_KEY_PERSIST_KEY, payload).catch(() => false),
+      secureSet(AUTO_KEY_PERSIST_KEY, payload).catch(() => {}),
+      AsyncStorage.setItem(AUTO_KEY_PERSIST_KEY, payload).catch(() => {}),
+    ]);
+  }
+
+  private async readAutoKeyFromBackupStores(): Promise<ApiKey | null> {
+    const sources: (() => Promise<string | null>)[] = [
+      () => nativeGetPersistentValue(AUTO_KEY_PERSIST_KEY),
+      () => secureGet(AUTO_KEY_PERSIST_KEY),
+      () => AsyncStorage.getItem(AUTO_KEY_PERSIST_KEY),
+    ];
+    for (const read of sources) {
+      try {
+        const raw = await read();
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as Partial<ApiKey>;
+        if (parsed && typeof parsed.key === 'string' && parsed.key.trim().length > 0) {
+          return {
+            id: typeof parsed.id === 'number' ? parsed.id : 1,
+            name: parsed.name || '默认自动密钥',
+            prefix: parsed.prefix || parsed.key.slice(0, 14),
+            enabled: parsed.enabled ?? true,
+            expires_at: null,
+            max_ips: parsed.max_ips ?? 0,
+            ip_allowlist: Array.isArray(parsed.ip_allowlist) ? parsed.ip_allowlist : [],
+            models: Array.isArray(parsed.models) ? parsed.models : [],
+            realm: parsed.realm ?? '',
+            quota: null,
+            used_tokens: parsed.used_tokens ?? 0,
+            quota_credit: 0,
+            used_credit: parsed.used_credit ?? 0,
+            daily_quota: 0,
+            daily_used_tokens: parsed.daily_used_tokens ?? 0,
+            upstream_id: null,
+            packet_id: null,
+            created_at: parsed.created_at ?? nowSec(),
+            last_used_at: parsed.last_used_at ?? null,
+            key: parsed.key.trim(),
+          };
+        }
+      } catch {
+        // try next backup store
+      }
+    }
+    return null;
+  }
+
+  private async restoreAccountsFromBackupIfEmpty(db: StandaloneDB): Promise<void> {
+    if (db.accounts.length > 0) return;
+    const sources: (() => Promise<string | null>)[] = [
+      () => nativeGetPersistentValue(ACCOUNTS_BACKUP_KEY),
+      () => AsyncStorage.getItem(ACCOUNTS_BACKUP_KEY),
+    ];
+    for (const read of sources) {
+      try {
+        const raw = await read();
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          db.accounts = parsed as StoredAccountAuth[];
+          return;
+        }
+      } catch {
+        // try next backup store
+      }
+    }
+  }
 
   async ensureLoaded(): Promise<StandaloneDB> {
     if (this.db) return this.db;
@@ -272,6 +388,8 @@ class LocalStandaloneEngine {
         } catch {
           this.db = createEmptyDB();
         }
+        await this.restoreAccountsFromBackupIfEmpty(this.db);
+        this.trimForLowPower(this.db);
         return this.db;
       })();
     }
@@ -280,10 +398,20 @@ class LocalStandaloneEngine {
 
   private async persist(): Promise<void> {
     if (!this.db) return;
+    this.trimForLowPower(this.db);
     try {
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(this.db));
     } catch {
       // ignore quota error
+    }
+    try {
+      const accountsJson = JSON.stringify(this.db.accounts);
+      await Promise.all([
+        nativeSavePersistentValue(ACCOUNTS_BACKUP_KEY, accountsJson).catch(() => false),
+        AsyncStorage.setItem(ACCOUNTS_BACKUP_KEY, accountsJson).catch(() => {}),
+      ]);
+    } catch {
+      // ignore backup error
     }
   }
 
@@ -302,7 +430,7 @@ class LocalStandaloneEngine {
       detail,
       ip: '127.0.0.1 (本机)',
     });
-    if (db.auditLogs.length > 200) db.auditLogs.length = 200;
+    if (db.auditLogs.length > 20) db.auditLogs.length = 20;
   }
 
   private toPublicAccount(a: StoredAccountAuth): Account {
@@ -612,7 +740,7 @@ class LocalStandaloneEngine {
       message: res.message,
       auto: false,
     });
-    if (db.checkinLogs.length > 300) db.checkinLogs.length = 300;
+    if (db.checkinLogs.length > 30) db.checkinLogs.length = 30;
 
     if (res.code === 0) {
       const cr = await tencentFetchCredits(acc);
@@ -978,7 +1106,7 @@ class LocalStandaloneEngine {
         credit: res.usage.credit ?? null,
         account: `${acc.nickname}(${acc.uid.slice(0, 8)})`,
       });
-      if (db.requestLogs.length > 500) db.requestLogs.length = 500;
+      if (db.requestLogs.length > 30) db.requestLogs.length = 30;
 
       if (res.ok) {
         acc.success_count += 1;
@@ -1729,6 +1857,252 @@ class LocalStandaloneEngine {
     });
   }
 
+  /* ── Persistent Auto API Key & Low-Power Daily Auto Check-In ── */
+  async ensureAutoKey(): Promise<{ key: ApiKey; created: boolean }> {
+    const db = await this.ensureLoaded();
+    let found = db.keys.find((k) => k.enabled && typeof k.key === 'string' && k.key.trim().length > 0);
+    let created = false;
+
+    if (!found) {
+      const recovered = await this.readAutoKeyFromBackupStores();
+      if (recovered) {
+        const existingIdx = db.keys.findIndex((k) => k.key === recovered.key || k.id === recovered.id);
+        if (existingIdx >= 0) {
+          db.keys[existingIdx] = { ...db.keys[existingIdx], ...recovered, enabled: true };
+          found = db.keys[existingIdx];
+        } else {
+          db.keys.unshift(recovered);
+          found = recovered;
+        }
+        await this.persist();
+      }
+    }
+
+    if (!found) {
+      const id = this.allocId(db);
+      const rawKey = this.generateRawAutoKey();
+      found = {
+        id,
+        name: '默认自动密钥',
+        prefix: rawKey.slice(0, 14),
+        enabled: true,
+        expires_at: null,
+        max_ips: 0,
+        ip_allowlist: [],
+        models: [],
+        realm: '',
+        quota: null,
+        used_tokens: 0,
+        quota_credit: 0,
+        used_credit: 0,
+        daily_quota: 0,
+        daily_used_tokens: 0,
+        upstream_id: null,
+        packet_id: null,
+        created_at: nowSec(),
+        last_used_at: null,
+        key: rawKey,
+      };
+      db.keys.unshift(found);
+      created = true;
+      this.addAudit(db, 'auto_create_key', found.name, `自动生成持久密钥 ${found.prefix}`);
+      await this.persist();
+    }
+
+    await this.persistAutoKeyToAllStores(found);
+    return { key: { ...found }, created };
+  }
+
+  async resetAutoKey(): Promise<ApiKey> {
+    const db = await this.ensureLoaded();
+    const id = this.allocId(db);
+    const rawKey = this.generateRawAutoKey();
+    const item: ApiKey = {
+      id,
+      name: '默认自动密钥',
+      prefix: rawKey.slice(0, 14),
+      enabled: true,
+      expires_at: null,
+      max_ips: 0,
+      ip_allowlist: [],
+      models: [],
+      realm: '',
+      quota: null,
+      used_tokens: 0,
+      quota_credit: 0,
+      used_credit: 0,
+      daily_quota: 0,
+      daily_used_tokens: 0,
+      upstream_id: null,
+      packet_id: null,
+      created_at: nowSec(),
+      last_used_at: null,
+      key: rawKey,
+    };
+    db.keys = [item, ...db.keys.filter((k) => k.name !== '默认自动密钥')];
+    this.addAudit(db, 'reset_auto_key', item.name, `手动重置持久密钥 ${item.prefix}`);
+    await this.persist();
+    await this.persistAutoKeyToAllStores(item);
+    return { ...item };
+  }
+
+  async getDailyCheckinStatus(): Promise<DailyCheckinStatus> {
+    const db = await this.ensureLoaded();
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayMs = startOfToday.getTime();
+    const eligible = db.accounts.filter(
+      (a) =>
+        (a.realm || 'cn') === 'cn' &&
+        !a.skip_tasks &&
+        !a.manual_disabled &&
+        !a.needs_relogin &&
+        a.expires_at > nowSec(),
+    );
+    const checkedInCount = eligible.filter(
+      (a) => a.checkin_today != null && a.checkin_today * 1000 >= todayMs,
+    ).length;
+    return {
+      enabled: db.dailyPlan.checkin.enabled,
+      hour: db.dailyPlan.checkin.hour ?? 8,
+      lastRunDate: db.dailyPlan.checkin.last_run || '',
+      checkedInCount,
+      eligibleCount: eligible.length,
+      lastMessage: this.lastCheckinMessage,
+    };
+  }
+
+  async updateDailyCheckinConfig(enabled: boolean, hour: number): Promise<DailyCheckinStatus> {
+    const db = await this.ensureLoaded();
+    const safeHour = Math.max(0, Math.min(23, Math.round(hour)));
+    db.dailyPlan.checkin.enabled = enabled;
+    db.dailyPlan.checkin.hour = safeHour;
+    await this.persist();
+    await scheduleNativeDailyCheckin(enabled, safeHour);
+    return this.getDailyCheckinStatus();
+  }
+
+  async maybeRunDailyAutoCheckin(force = false): Promise<{
+    ran: boolean;
+    succeeded: number;
+    already: number;
+    skipped: number;
+    message: string;
+  }> {
+    if (this.autoCheckinPromise) return this.autoCheckinPromise;
+
+    const run = async () => {
+      const db = await this.ensureLoaded();
+      const cfg = db.dailyPlan.checkin;
+      if (!force && !cfg.enabled) {
+        return { ran: false, succeeded: 0, already: 0, skipped: 0, message: '每日自动签到已关闭' };
+      }
+
+      const today = todayStr(0);
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+      const todayMs = startOfToday.getTime();
+      const nowHour = new Date().getHours();
+
+      if (!force && (cfg.hour ?? 8) > 0 && nowHour < (cfg.hour ?? 8)) {
+        return { ran: false, succeeded: 0, already: 0, skipped: 0, message: `未到设定签到时间（${cfg.hour}:00）` };
+      }
+
+      const eligible = db.accounts.filter(
+        (a) =>
+          (a.realm || 'cn') === 'cn' &&
+          !a.skip_tasks &&
+          !a.manual_disabled &&
+          !a.needs_relogin &&
+          a.expires_at > nowSec(),
+      );
+      if (eligible.length === 0) {
+        return { ran: false, succeeded: 0, already: 0, skipped: 0, message: '暂无可签到的国内版账号' };
+      }
+
+      const pending = eligible.filter(
+        (a) => !(a.checkin_today != null && a.checkin_today * 1000 >= todayMs),
+      );
+      if (!force && pending.length === 0 && cfg.last_run === today) {
+        return {
+          ran: false,
+          succeeded: 0,
+          already: eligible.length,
+          skipped: 0,
+          message: `今日已全部签到（${eligible.length}/${eligible.length}）`,
+        };
+      }
+      if (!force && pending.length === 0) {
+        cfg.last_run = today;
+        await this.persist();
+        return {
+          ran: false,
+          succeeded: 0,
+          already: eligible.length,
+          skipped: 0,
+          message: `今日已全部签到（${eligible.length}/${eligible.length}）`,
+        };
+      }
+
+      const targets = force ? eligible : pending;
+      let succeeded = 0;
+      let already = force ? 0 : eligible.length - pending.length;
+      let skipped = 0;
+
+      for (const acc of targets) {
+        try {
+          const res = await tencentCheckin(acc);
+          if (res.already || res.code === 10001) {
+            already += 1;
+            acc.checkin_today = nowSec();
+          } else if (res.code === 0) {
+            succeeded += 1;
+            acc.checkin_today = nowSec();
+            const cr = await tencentFetchCredits(acc).catch(() => null);
+            if (cr && cr.ok) {
+              acc.credits = cr.credits;
+              acc.expiries = cr.expiries;
+            }
+          } else {
+            skipped += 1;
+          }
+          db.checkinLogs.unshift({
+            id: this.allocId(db),
+            ts: nowSec(),
+            uid: acc.uid,
+            nickname: acc.nickname,
+            source: force ? 'manual' : 'auto',
+            kind: 'checkin',
+            success: res.code === 0 || res.code === 10001,
+            code: res.code,
+            message: res.message,
+            auto: !force,
+          });
+        } catch {
+          skipped += 1;
+        }
+      }
+
+      if (pending.length === 0 || succeeded + already >= eligible.length || force) {
+        cfg.last_run = today;
+      }
+      const msg =
+        succeeded > 0
+          ? `签到完成：新签 ${succeeded} 个，今日已签 ${already} 个`
+          : already > 0
+            ? `今日已全部签到（${already}/${eligible.length}）`
+            : `签到未完成，失败/跳过 ${skipped} 个`;
+      this.lastCheckinMessage = msg;
+      await this.persist();
+      return { ran: true, succeeded, already, skipped, message: msg };
+    };
+
+    this.autoCheckinPromise = run().finally(() => {
+      this.autoCheckinPromise = null;
+    });
+    return this.autoCheckinPromise;
+  }
+
   /* ── Local Built-in OpenAI HTTP Gateway Methods ── */
   async gatewayHealth(): Promise<{
     ok: boolean;
@@ -1993,7 +2367,7 @@ class LocalStandaloneEngine {
         credit: res.usage.credit ?? null,
         account: `${acc.nickname}(${acc.uid.slice(0, 8)})`,
       });
-      if (db.requestLogs.length > 500) db.requestLogs.length = 500;
+      if (db.requestLogs.length > 30) db.requestLogs.length = 30;
 
       if (res.ok) {
         acc.success_count += 1;

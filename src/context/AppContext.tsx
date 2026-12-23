@@ -1,10 +1,9 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { Appearance } from 'react-native';
-import { authApi, client } from '@/api/client';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Appearance, AppState, PermissionsAndroid, Platform } from 'react-native';
+import { client } from '@/api/client';
 import { darkPalette, lightPalette, type ThemePalette } from '@/theme/colors';
-import type { AuthMode, Me, Realm, ServerProfile } from '@/types/api';
-import { normalizeBaseUrl } from '@/utils/format';
-import { secureGet, secureSet, storeGetJSON, storeSetJSON } from '@/utils/storage';
+import type { ApiKey, Realm } from '@/types/api';
+import { storeGetJSON, storeSetJSON } from '@/utils/storage';
 import {
   DEFAULT_GATEWAY_PORT,
   detectDeviceLocalIp,
@@ -14,26 +13,22 @@ import {
   saveGatewayPort,
 } from '@/utils/network';
 import {
+  getBatteryOptimizationStatus,
   getLocalGatewayStatus,
   isLocalGatewaySupported,
+  openAppSettings,
+  requestIgnoreBatteryOptimizations,
+  scheduleNativeDailyCheckin,
   startLocalGateway,
   stopLocalGateway,
+  subscribeDailyCheckinTick,
+  type BatteryOptimizationStatus,
   type LocalGatewayState,
 } from '@/engine/localGateway';
+import { localEngine, type DailyCheckinStatus } from '@/engine/localStore';
 
-const KEY_PROFILES = 'wb_server_profiles_v1';
-const KEY_ACTIVE_ID = 'wb_active_profile_id_v1';
 const KEY_THEME = 'wb_theme_mode_v1';
 const KEY_REALM = 'wb_realm_v1';
-
-const DEFAULT_LOCAL_PROFILE: ServerProfile = {
-  id: 'standalone_local',
-  name: '本机独立运行 (脱离电脑)',
-  baseUrl: 'direct://tencent-codebuddy',
-  authMode: 'local',
-  username: '本机管理员',
-  lastUsedAt: Date.now(),
-};
 
 interface ToastState {
   id: number;
@@ -44,9 +39,6 @@ interface ToastState {
 interface AppContextValue {
   ready: boolean;
   authenticated: boolean;
-  me: Me | null;
-  activeProfile: ServerProfile | null;
-  profiles: ServerProfile[];
   realm: Realm;
   setRealm: (r: Realm) => void;
   themeMode: 'dark' | 'light' | 'system';
@@ -54,13 +46,22 @@ interface AppContextValue {
   colors: ThemePalette;
   toast: ToastState | null;
   showToast: (message: string, tone?: ToastState['tone']) => void;
-  enterLocalMode: () => Promise<void>;
-  loginWithSession: (opts: { name: string; baseUrl: string; username: string; password: string }) => Promise<void>;
-  loginWithToken: (opts: { name: string; baseUrl: string; token: string }) => Promise<void>;
-  enterDemoMode: () => Promise<void>;
-  switchProfile: (profile: ServerProfile) => Promise<boolean>;
-  deleteProfile: (id: string) => Promise<void>;
-  logout: () => Promise<void>;
+  autoKey: ApiKey | null;
+  resetAutoKey: () => Promise<ApiKey>;
+  batteryStatus: BatteryOptimizationStatus;
+  refreshBatteryStatus: () => Promise<BatteryOptimizationStatus>;
+  requestBatteryExemption: () => Promise<boolean>;
+  openSystemAppSettings: () => Promise<boolean>;
+  checkinStatus: DailyCheckinStatus;
+  refreshCheckinStatus: () => Promise<DailyCheckinStatus>;
+  updateCheckinConfig: (enabled: boolean, hour: number) => Promise<DailyCheckinStatus>;
+  runCheckinNow: (force?: boolean) => Promise<{
+    ran: boolean;
+    succeeded: number;
+    already: number;
+    skipped: number;
+    message: string;
+  }>;
   gateway: LocalGatewayState;
   gatewayBusy: boolean;
   startGateway: (port?: number) => Promise<LocalGatewayState>;
@@ -68,18 +69,30 @@ interface AppContextValue {
   refreshGatewayStatus: () => Promise<LocalGatewayState>;
 }
 
+const DEFAULT_CHECKIN_STATUS: DailyCheckinStatus = {
+  enabled: true,
+  hour: 8,
+  lastRunDate: '',
+  checkedInCount: 0,
+  eligibleCount: 0,
+  lastMessage: '',
+};
+
 const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
-  const [authenticated, setAuthenticated] = useState(false);
-  const [me, setMe] = useState<Me | null>(null);
-  const [profiles, setProfiles] = useState<ServerProfile[]>([]);
-  const [activeProfile, setActiveProfile] = useState<ServerProfile | null>(null);
   const [realm, setRealmState] = useState<Realm>('cn');
   const [themeMode, setThemeModeState] = useState<'dark' | 'light' | 'system'>('dark');
   const [systemScheme, setSystemScheme] = useState(Appearance.getColorScheme() ?? 'dark');
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [autoKey, setAutoKey] = useState<ApiKey | null>(null);
+  const [checkinStatus, setCheckinStatus] = useState<DailyCheckinStatus>(DEFAULT_CHECKIN_STATUS);
+  const [batteryStatus, setBatteryStatus] = useState<BatteryOptimizationStatus>({
+    ignoringBatteryOptimizations: false,
+    manufacturer: '',
+    sdkInt: 0,
+  });
   const [gatewayBusy, setGatewayBusy] = useState(false);
   const [gateway, setGateway] = useState<LocalGatewayState>(() => ({
     supported: isLocalGatewaySupported(),
@@ -90,6 +103,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     startedAt: 0,
     error: null,
   }));
+  const lastAppState = useRef(AppState.currentState);
 
   useEffect(() => {
     const sub = Appearance.addChangeListener(({ colorScheme }) => {
@@ -103,7 +117,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setToast({ id, message, tone });
     setTimeout(() => {
       setToast((prev) => (prev?.id === id ? null : prev));
-    }, 3200);
+    }, 3000);
   }, []);
 
   const setThemeMode = useCallback((m: 'dark' | 'light' | 'system') => {
@@ -116,236 +130,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     storeSetJSON(KEY_REALM, r);
   }, []);
 
-  const saveProfiles = useCallback(async (next: ServerProfile[], activeId?: string | null) => {
-    setProfiles(next);
-    await secureSet(KEY_PROFILES, JSON.stringify(next));
-    if (activeId !== undefined) {
-      await storeSetJSON(KEY_ACTIVE_ID, activeId);
-    }
-  }, []);
-
-  const applyProfileToClient = useCallback(
-    (profile: ServerProfile) => {
-      client.configure({
-        baseUrl: profile.baseUrl,
-        authMode: profile.authMode,
-        apiToken: profile.apiToken,
-        sessionCookie: profile.sessionCookie,
-        onUnauthorized: () => {
-          setAuthenticated(false);
-          setMe(null);
-          showToast('远程会话已过期，请重新登录', 'warning');
-        },
-        onCookieCaptured: (cookie) => {
-          setProfiles((prev) => {
-            const updated = prev.map((p) => (p.id === profile.id ? { ...p, sessionCookie: cookie } : p));
-            secureSet(KEY_PROFILES, JSON.stringify(updated));
-            return updated;
-          });
-          setActiveProfile((prev) => (prev && prev.id === profile.id ? { ...prev, sessionCookie: cookie } : prev));
-        },
-      });
-    },
-    [showToast],
-  );
-
-  // Bootstrap: default directly to Standalone On-Device Mode (no PC or server needed!)
-  useEffect(() => {
-    (async () => {
-      try {
-        const savedTheme = await storeGetJSON<'dark' | 'light' | 'system'>(KEY_THEME, 'dark');
-        const savedRealm = await storeGetJSON<Realm>(KEY_REALM, 'cn');
-        setThemeModeState(savedTheme);
-        setRealmState(savedRealm);
-
-        const rawProfiles = await secureGet(KEY_PROFILES);
-        let parsedProfiles: ServerProfile[] = rawProfiles ? JSON.parse(rawProfiles) : [];
-        if (!parsedProfiles.some((p) => p.id === DEFAULT_LOCAL_PROFILE.id)) {
-          parsedProfiles = [DEFAULT_LOCAL_PROFILE, ...parsedProfiles];
-        }
-        setProfiles(parsedProfiles);
-
-        const activeId = await storeGetJSON<string | null>(KEY_ACTIVE_ID, DEFAULT_LOCAL_PROFILE.id);
-        const found = parsedProfiles.find((p) => p.id === activeId) ?? DEFAULT_LOCAL_PROFILE;
-        applyProfileToClient(found);
-        setActiveProfile(found);
-
-        if (found.authMode === 'local') {
-          setMe({ username: '本机管理员', role: 'admin' });
-          setAuthenticated(true);
-        } else if (found.authMode === 'demo') {
-          setMe({ username: 'admin', role: 'admin' });
-          setAuthenticated(true);
-        } else {
-          try {
-            const user = await authApi.me();
-            setMe(user);
-            setAuthenticated(true);
-          } catch {
-            // Fall back smoothly to local standalone mode if remote session expired
-            applyProfileToClient(DEFAULT_LOCAL_PROFILE);
-            setActiveProfile(DEFAULT_LOCAL_PROFILE);
-            setMe({ username: '本机管理员', role: 'admin' });
-            setAuthenticated(true);
-          }
-        }
-      } catch {
-        applyProfileToClient(DEFAULT_LOCAL_PROFILE);
-        setActiveProfile(DEFAULT_LOCAL_PROFILE);
-        setMe({ username: '本机管理员', role: 'admin' });
-        setAuthenticated(true);
-      } finally {
-        setReady(true);
-      }
-    })();
-  }, [applyProfileToClient]);
-
-  const upsertProfile = useCallback(
-    async (profile: ServerProfile) => {
-      const filtered = profiles.filter(
-        (p) => p.id !== profile.id && !(p.baseUrl === profile.baseUrl && p.authMode === profile.authMode),
-      );
-      const next = [profile, ...filtered];
-      setActiveProfile(profile);
-      await saveProfiles(next, profile.id);
-    },
-    [profiles, saveProfiles],
-  );
-
-  const enterLocalMode = useCallback(async () => {
-    const localProfile: ServerProfile = { ...DEFAULT_LOCAL_PROFILE, lastUsedAt: Date.now() };
-    applyProfileToClient(localProfile);
-    setMe({ username: '本机管理员', role: 'admin' });
-    setAuthenticated(true);
-    await upsertProfile(localProfile);
-    showToast('已切换到本机独立运行模式（手机直连腾讯，无需电脑）', 'success');
-  }, [applyProfileToClient, showToast, upsertProfile]);
-
-  const loginWithSession = useCallback(
-    async ({ name, baseUrl, username, password }: { name: string; baseUrl: string; username: string; password: string }) => {
-      const normalized = normalizeBaseUrl(baseUrl);
-      if (!normalized) throw new Error('请输入有效的服务器地址');
-      const profileId = `srv_${Date.now()}`;
-      const draft: ServerProfile = {
-        id: profileId,
-        name: name.trim() || normalized.replace(/^https?:\/\//, ''),
-        baseUrl: normalized,
-        authMode: 'session',
-        username: username.trim(),
-        lastUsedAt: Date.now(),
-      };
-      applyProfileToClient(draft);
-      const res = await authApi.login(username.trim(), password);
-      const captured = client.getConfig().sessionCookie;
-      const finalProfile: ServerProfile = { ...draft, sessionCookie: captured };
-      setMe({ username: res.username, role: (res.role as 'admin' | 'viewer') || 'admin' });
-      setAuthenticated(true);
-      await upsertProfile(finalProfile);
-      showToast(`已连接到 ${finalProfile.name}`, 'success');
-    },
-    [applyProfileToClient, showToast, upsertProfile],
-  );
-
-  const loginWithToken = useCallback(
-    async ({ name, baseUrl, token }: { name: string; baseUrl: string; token: string }) => {
-      const normalized = normalizeBaseUrl(baseUrl);
-      if (!normalized) throw new Error('请输入有效的服务器地址');
-      if (!token.trim()) throw new Error('请输入管理面 API Token');
-      const draft: ServerProfile = {
-        id: `tok_${Date.now()}`,
-        name: name.trim() || normalized.replace(/^https?:\/\//, ''),
-        baseUrl: normalized,
-        authMode: 'token',
-        apiToken: token.trim(),
-        lastUsedAt: Date.now(),
-      };
-      applyProfileToClient(draft);
-      const user = await authApi.me();
-      setMe(user);
-      setAuthenticated(true);
-      await upsertProfile(draft);
-      showToast(`已通过 API Token 连接到 ${draft.name}`, 'success');
-    },
-    [applyProfileToClient, showToast, upsertProfile],
-  );
-
-  const enterDemoMode = useCallback(async () => {
-    const demoProfile: ServerProfile = {
-      id: 'demo_builtin',
-      name: '示例数据预览 (Demo)',
-      baseUrl: 'demo://workbuddy-mobile',
-      authMode: 'demo' as AuthMode,
-      username: 'admin',
-      lastUsedAt: Date.now(),
-    };
-    applyProfileToClient(demoProfile);
-    setMe({ username: 'admin', role: 'admin' });
-    setAuthenticated(true);
-    await upsertProfile(demoProfile);
-    showToast('已切换到内置示例数据模式', 'success');
-  }, [applyProfileToClient, showToast, upsertProfile]);
-
-  const switchProfile = useCallback(
-    async (profile: ServerProfile): Promise<boolean> => {
-      applyProfileToClient(profile);
-      if (profile.authMode === 'local' || profile.authMode === 'demo') {
-        setActiveProfile(profile);
-        setMe({ username: profile.authMode === 'local' ? '本机管理员' : 'admin', role: 'admin' });
-        setAuthenticated(true);
-        await storeSetJSON(KEY_ACTIVE_ID, profile.id);
-        showToast(`已切换到 ${profile.name}`, 'success');
-        return true;
-      }
-      try {
-        const user = await authApi.me();
-        const updated = { ...profile, lastUsedAt: Date.now() };
-        setActiveProfile(updated);
-        setMe(user);
-        setAuthenticated(true);
-        await saveProfiles(
-          profiles.map((p) => (p.id === profile.id ? updated : p)),
-          profile.id,
-        );
-        showToast(`已切换到 ${profile.name}`, 'success');
-        return true;
-      } catch (e: unknown) {
-        showToast(e instanceof Error ? e.message : '会话已失效，请重新登录该服务器', 'warning');
-        return false;
-      }
-    },
-    [applyProfileToClient, profiles, saveProfiles, showToast],
-  );
-
-  const deleteProfile = useCallback(
-    async (id: string) => {
-      if (id === DEFAULT_LOCAL_PROFILE.id) {
-        showToast('本机独立模式不可删除', 'warning');
-        return;
-      }
-      const next = profiles.filter((p) => p.id !== id);
-      await saveProfiles(next, activeProfile?.id === id ? DEFAULT_LOCAL_PROFILE.id : activeProfile?.id);
-      if (activeProfile?.id === id) {
-        await enterLocalMode();
-      }
-    },
-    [activeProfile?.id, enterLocalMode, profiles, saveProfiles, showToast],
-  );
-
-  const logout = useCallback(async () => {
-    try {
-      await authApi.logout();
-    } catch {
-      // ignore
-    }
-    setAuthenticated(false);
-    setMe(null);
-    await storeSetJSON(KEY_ACTIVE_ID, null);
-  }, []);
-
   const refreshGatewayStatus = useCallback(async (): Promise<LocalGatewayState> => {
     const st = await getLocalGatewayStatus();
     setGateway(st);
     return st;
+  }, []);
+
+  const refreshBatteryStatus = useCallback(async (): Promise<BatteryOptimizationStatus> => {
+    const st = await getBatteryOptimizationStatus();
+    setBatteryStatus(st);
+    return st;
+  }, []);
+
+  const requestBatteryExemption = useCallback(async (): Promise<boolean> => {
+    const ok = await requestIgnoreBatteryOptimizations();
+    return ok;
+  }, []);
+
+  const openSystemAppSettings = useCallback(async (): Promise<boolean> => {
+    return openAppSettings();
+  }, []);
+
+  const refreshCheckinStatus = useCallback(async (): Promise<DailyCheckinStatus> => {
+    const st = await localEngine.getDailyCheckinStatus();
+    setCheckinStatus(st);
+    return st;
+  }, []);
+
+  const updateCheckinConfig = useCallback(async (enabled: boolean, hour: number): Promise<DailyCheckinStatus> => {
+    const st = await localEngine.updateDailyCheckinConfig(enabled, hour);
+    setCheckinStatus(st);
+    return st;
+  }, []);
+
+  const runCheckinNow = useCallback(async (force = true) => {
+    const res = await localEngine.maybeRunDailyAutoCheckin(force);
+    const st = await localEngine.getDailyCheckinStatus();
+    setCheckinStatus(st);
+    return res;
+  }, []);
+
+  const resetAutoKey = useCallback(async (): Promise<ApiKey> => {
+    const next = await localEngine.resetAutoKey();
+    setAutoKey(next);
+    return next;
   }, []);
 
   const startGateway = useCallback(async (port?: number): Promise<LocalGatewayState> => {
@@ -374,30 +202,116 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Auto-start built-in local HTTP gateway when running in standalone local mode on Android APK
+  // Bootstrap standalone Lite mode: restore prefs, auto-create persistent key, ready immediately
+  useEffect(() => {
+    (async () => {
+      try {
+        client.configure({
+          baseUrl: 'direct://tencent-codebuddy',
+          authMode: 'local',
+        });
+
+        const [savedTheme, savedRealm] = await Promise.all([
+          storeGetJSON<'dark' | 'light' | 'system'>(KEY_THEME, 'dark'),
+          storeGetJSON<Realm>(KEY_REALM, 'cn'),
+        ]);
+        setThemeModeState(savedTheme);
+        setRealmState(savedRealm);
+
+        const [{ key }, ckStatus] = await Promise.all([
+          localEngine.ensureAutoKey(),
+          localEngine.getDailyCheckinStatus(),
+        ]);
+        setAutoKey(key);
+        setCheckinStatus(ckStatus);
+      } catch {
+        // continue gracefully
+      } finally {
+        setReady(true);
+      }
+    })();
+  }, []);
+
+  // After ready: request notification permission (Android 13+), auto-start background gateway, schedule daily check-in
   useEffect(() => {
     if (!ready) return;
-    if (activeProfile?.authMode !== 'local') return;
-    if (!isLocalGatewaySupported()) return;
-
     let cancelled = false;
+
     (async () => {
-      const enabled = await getGatewayEnabledPref();
-      const port = await getSavedGatewayPort();
-      if (cancelled) return;
-      if (!enabled) {
-        const st = await getLocalGatewayStatus();
-        if (!cancelled) setGateway({ ...st, port });
-        return;
+      // Android 13+ notification permission for foreground keep-alive notification (non-blocking)
+      if (Platform.OS === 'android' && Number(Platform.Version) >= 33) {
+        try {
+          await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+        } catch {
+          // ignore
+        }
       }
-      const ip = await detectDeviceLocalIp();
-      const st = await startLocalGateway(port, ip);
-      if (!cancelled) setGateway(st);
+
+      if (cancelled) return;
+
+      // Refresh battery optimization status
+      const bat = await getBatteryOptimizationStatus();
+      if (!cancelled) setBatteryStatus(bat);
+
+      // Auto-start background HTTP gateway process when supported & enabled
+      if (isLocalGatewaySupported()) {
+        const enabled = await getGatewayEnabledPref();
+        const port = await getSavedGatewayPort();
+        if (!cancelled) {
+          if (enabled) {
+            const ip = await detectDeviceLocalIp();
+            const st = await startLocalGateway(port, ip);
+            if (!cancelled) setGateway(st);
+          } else {
+            const st = await getLocalGatewayStatus();
+            if (!cancelled) setGateway({ ...st, port });
+          }
+        }
+      }
+
+      // Sync native low-power daily check-in alarm & silently run today's check-in if due
+      const ck = await localEngine.getDailyCheckinStatus();
+      if (!cancelled) setCheckinStatus(ck);
+      await scheduleNativeDailyCheckin(ck.enabled, ck.hour);
+      await localEngine.maybeRunDailyAutoCheckin(false).catch(() => {});
+      const updatedCk = await localEngine.getDailyCheckinStatus();
+      if (!cancelled) setCheckinStatus(updatedCk);
     })();
+
     return () => {
       cancelled = true;
     };
-  }, [ready, activeProfile?.authMode]);
+  }, [ready]);
+
+  // Event-driven updates on app resume & native daily alarm tick (zero background polling!)
+  useEffect(() => {
+    if (!ready) return;
+
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      const prev = lastAppState.current;
+      lastAppState.current = nextState;
+      if ((prev === 'background' || prev === 'inactive') && nextState === 'active') {
+        refreshGatewayStatus().catch(() => {});
+        refreshBatteryStatus().catch(() => {});
+        localEngine
+          .maybeRunDailyAutoCheckin(false)
+          .then(() => refreshCheckinStatus())
+          .catch(() => {});
+      }
+    });
+
+    const unsubTick = subscribeDailyCheckinTick(() => {
+      localEngine
+        .maybeRunDailyAutoCheckin(false)
+        .then(() => refreshCheckinStatus())
+        .catch(() => {});
+    });
+
+    return () => {
+      appStateSub.remove();
+      unsubTick();
+    };
+  }, [ready, refreshBatteryStatus, refreshCheckinStatus, refreshGatewayStatus]);
 
   const colors = useMemo(() => {
     const resolved = themeMode === 'system' ? systemScheme : themeMode;
@@ -407,10 +321,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<AppContextValue>(
     () => ({
       ready,
-      authenticated,
-      me,
-      activeProfile,
-      profiles,
+      authenticated: true,
       realm,
       setRealm,
       themeMode,
@@ -418,13 +329,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       colors,
       toast,
       showToast,
-      enterLocalMode,
-      loginWithSession,
-      loginWithToken,
-      enterDemoMode,
-      switchProfile,
-      deleteProfile,
-      logout,
+      autoKey,
+      resetAutoKey,
+      batteryStatus,
+      refreshBatteryStatus,
+      requestBatteryExemption,
+      openSystemAppSettings,
+      checkinStatus,
+      refreshCheckinStatus,
+      updateCheckinConfig,
+      runCheckinNow,
       gateway,
       gatewayBusy,
       startGateway,
@@ -433,10 +347,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       ready,
-      authenticated,
-      me,
-      activeProfile,
-      profiles,
       realm,
       setRealm,
       themeMode,
@@ -444,13 +354,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       colors,
       toast,
       showToast,
-      enterLocalMode,
-      loginWithSession,
-      loginWithToken,
-      enterDemoMode,
-      switchProfile,
-      deleteProfile,
-      logout,
+      autoKey,
+      resetAutoKey,
+      batteryStatus,
+      refreshBatteryStatus,
+      requestBatteryExemption,
+      openSystemAppSettings,
+      checkinStatus,
+      refreshCheckinStatus,
+      updateCheckinConfig,
+      runCheckinNow,
       gateway,
       gatewayBusy,
       startGateway,

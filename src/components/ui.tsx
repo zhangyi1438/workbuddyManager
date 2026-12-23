@@ -356,7 +356,7 @@ export function RealmPill() {
     >
       <Ionicons name="globe-outline" size={13} color={colors.primary} />
       <Text style={[styles.realmPillText, { color: colors.primary }]}>
-        {realm === 'cn' ? '国内 CN' : '国际 Global'}
+        {realm === 'cn' ? '国内版' : '国际版'}
       </Text>
     </TouchableOpacity>
   );
