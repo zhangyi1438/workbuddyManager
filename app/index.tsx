@@ -26,10 +26,14 @@ import {
   getAccountState,
 } from '@/utils/format';
 import {
+  DEFAULT_GATEWAY_PATH,
   DEFAULT_GATEWAY_PORT,
   detectDeviceLocalIp,
+  getSavedGatewayPath,
   getSavedGatewayPort,
+  normalizeGatewayPath,
   resolveEndpointInfo,
+  saveGatewayPath,
   saveGatewayPort,
 } from '@/utils/network';
 import { probeLocalGateway } from '@/engine/localGateway';
@@ -40,6 +44,14 @@ const CHECKIN_HOURS: { label: string; hour: number }[] = [
   { label: '08:00', hour: 8 },
   { label: '09:00', hour: 9 },
   { label: '12:00', hour: 12 },
+];
+
+const PATH_PRESETS: { label: string; value: string }[] = [
+  { label: '/v1（默认）', value: '/v1' },
+  { label: '/v1/chat/completions', value: '/v1/chat/completions' },
+  { label: '/v1/messages', value: '/v1/messages' },
+  { label: '/api/v1', value: '/api/v1' },
+  { label: '无后缀', value: '' },
 ];
 
 function maskApiKey(key?: string): string {
@@ -74,15 +86,18 @@ export default function LiteHomeScreen() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [localIp, setLocalIp] = useState('127.0.0.1');
   const [localPort, setLocalPort] = useState<number>(DEFAULT_GATEWAY_PORT);
+  const [localPath, setLocalPath] = useState<string>(DEFAULT_GATEWAY_PATH);
   const [showPlainKey, setShowPlainKey] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeMsg, setProbeMsg] = useState<string | null>(null);
   const [checkinBusy, setCheckinBusy] = useState(false);
   const [creditsBusy, setCreditsBusy] = useState(false);
 
-  // Port edit modal
+  // Port & path suffix edit modals
   const [portModalOpen, setPortModalOpen] = useState(false);
   const [portDraft, setPortDraft] = useState(String(DEFAULT_GATEWAY_PORT));
+  const [pathModalOpen, setPathModalOpen] = useState(false);
+  const [pathDraft, setPathDraft] = useState(DEFAULT_GATEWAY_PATH);
 
   // Account detail sheet
   const [selected, setSelected] = useState<Account | null>(null);
@@ -118,10 +133,11 @@ export default function LiteHomeScreen() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [accRes, ip, port] = await Promise.all([
+      const [accRes, ip, port, savedPath] = await Promise.all([
         accountApi.list().catch(() => null),
         detectDeviceLocalIp(),
         getSavedGatewayPort(),
+        getSavedGatewayPath(),
         refreshGatewayStatus(),
         refreshBatteryStatus(),
         refreshCheckinStatus(),
@@ -130,6 +146,8 @@ export default function LiteHomeScreen() {
       setLocalIp(ip);
       setLocalPort(port);
       setPortDraft(String(port));
+      setLocalPath(savedPath);
+      setPathDraft(savedPath);
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : '数据加载失败', 'danger');
     }
@@ -245,8 +263,8 @@ export default function LiteHomeScreen() {
   );
 
   const endpoint = useMemo(
-    () => resolveEndpointInfo(localIp, gateway.running ? gateway.port : localPort, null),
-    [localIp, localPort, gateway.running, gateway.port],
+    () => resolveEndpointInfo(localIp, gateway.running ? gateway.port : localPort, null, localPath),
+    [localIp, localPort, localPath, gateway.running, gateway.port],
   );
 
   const totalCredits = useMemo(
@@ -576,6 +594,22 @@ export default function LiteHomeScreen() {
           </View>
 
           <View style={{ marginTop: 10, gap: 6 }}>
+            <View style={styles.rowBetween}>
+              <Text style={{ color: colors.textMuted, fontSize: 11 }}>
+                当前后缀：{localPath || '无后缀'}
+              </Text>
+              <TouchableOpacity
+                activeOpacity={0.75}
+                onPress={() => {
+                  setPathDraft(localPath);
+                  setPathModalOpen(true);
+                }}
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 3, paddingVertical: 2 }}
+              >
+                <Ionicons name="create-outline" size={13} color={colors.primary} />
+                <Text style={{ color: colors.primary, fontSize: 11, fontWeight: '600' }}>修改后缀</Text>
+              </TouchableOpacity>
+            </View>
             <View style={[styles.urlRow, { backgroundColor: colors.cardAlt, borderColor: colors.border }]}>
               <View style={{ flex: 1 }}>
                 <Text style={{ color: colors.textMuted, fontSize: 10 }}>本机接口地址（推荐同手机客户端）</Text>
@@ -843,9 +877,69 @@ export default function LiteHomeScreen() {
         </Card>
 
         <Text style={{ color: colors.textMuted, fontSize: 11, textAlign: 'center', marginTop: 6 }}>
-          WorkBuddy 精简版 v1.3.1 · 本机直连 · 极简低功耗
+          WorkBuddy 精简版 v1.3.2 · 本机直连 · 极简低功耗
         </Text>
       </ScrollView>
+
+      {/* Edit Endpoint Path Suffix Sheet */}
+      <SheetModal visible={pathModalOpen} onClose={() => setPathModalOpen(false)} title="自定义接口地址后缀">
+        <InputField
+          label="自定义后缀（留空则不加后缀）"
+          value={pathDraft}
+          onChangeText={setPathDraft}
+          placeholder="例如 /v1、/api/v1 或 /v1/chat/completions"
+          autoCapitalize="none"
+          autoCorrect={false}
+          hint="保存后立即生效，并永久写入本地存储（关闭 APP / 重启手机不丢失）"
+        />
+
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
+          {PATH_PRESETS.map((opt) => {
+            const active = normalizeGatewayPath(pathDraft) === opt.value;
+            return (
+              <TouchableOpacity
+                key={opt.label}
+                activeOpacity={0.75}
+                onPress={() => setPathDraft(opt.value)}
+                style={[
+                  styles.chip,
+                  {
+                    backgroundColor: active ? colors.primarySoft : colors.cardAlt,
+                    borderColor: active ? colors.primary : colors.border,
+                  },
+                ]}
+              >
+                <Text style={{ color: active ? colors.primary : colors.textSecondary, fontSize: 11, fontWeight: '600' }}>
+                  {opt.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+
+        <View style={[styles.statusStrip, { backgroundColor: colors.cardAlt, borderColor: colors.border, marginTop: 0 }]}>
+          <Text style={{ color: colors.textMuted, fontSize: 10 }}>实时预览（本机地址）</Text>
+          <Text selectable style={[styles.urlText, { color: colors.text }]}>
+            {`http://127.0.0.1:${gateway.running ? gateway.port : localPort}${normalizeGatewayPath(pathDraft)}`}
+          </Text>
+          <Text style={{ color: colors.textMuted, fontSize: 10, marginTop: 4 }}>实时预览（局域网地址）</Text>
+          <Text selectable style={[styles.urlText, { color: colors.textSecondary }]}>
+            {`http://${localIp}:${gateway.running ? gateway.port : localPort}${normalizeGatewayPath(pathDraft)}`}
+          </Text>
+        </View>
+
+        <Button
+          title="保存后缀"
+          icon="checkmark"
+          onPress={async () => {
+            const saved = await saveGatewayPath(pathDraft);
+            setLocalPath(saved);
+            setPathDraft(saved);
+            setPathModalOpen(false);
+            showToast('接口后缀已保存并立即生效', 'success');
+          }}
+        />
+      </SheetModal>
 
       {/* Edit Port Sheet */}
       <SheetModal visible={portModalOpen} onClose={() => setPortModalOpen(false)} title="修改后台服务端口">

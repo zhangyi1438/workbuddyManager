@@ -12,7 +12,7 @@
 import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import { localEngine } from './localStore';
 import type { ChatStreamDelta, OpenAiMessageInput, OpenAiToolCall } from './tencent';
-import { DEFAULT_GATEWAY_PORT } from '@/utils/network';
+import { DEFAULT_GATEWAY_PORT, getCachedGatewayPath, getSavedGatewayPath } from '@/utils/network';
 
 interface NativeGatewayModuleSpec {
   startServer(port: number, hostHint: string): Promise<NativeGatewayStatus>;
@@ -892,10 +892,39 @@ async function handleAnthropicMessages(
   });
 }
 
+const KNOWN_GATEWAY_PATHS = new Set([
+  '/',
+  '/healthz',
+  '/api/healthz',
+  '/v1/healthz',
+  '/v1/models',
+  '/models',
+  '/v1/chat/completions',
+  '/chat/completions',
+  '/v1/messages',
+  '/messages',
+  '/v1/messages/count_tokens',
+  '/messages/count_tokens',
+]);
+
+function resolveRoutePath(rawPath: string): string {
+  if (KNOWN_GATEWAY_PATHS.has(rawPath)) return rawPath;
+  const customPrefix = getCachedGatewayPath();
+  if (customPrefix) {
+    if (rawPath === customPrefix) return '/';
+    if (rawPath.startsWith(`${customPrefix}/`)) {
+      const stripped = rawPath.slice(customPrefix.length);
+      return stripped.startsWith('/') ? stripped : `/${stripped}`;
+    }
+  }
+  return rawPath;
+}
+
 async function handleIncomingRequest(req: IncomingGatewayRequest): Promise<void> {
   if (!nativeMod) return;
   const method = (req.method || 'GET').toUpperCase();
-  const rawPath = (req.path || '/').replace(/\/+$/, '') || '/';
+  const originalPath = (req.path || '/').replace(/\/+$/, '') || '/';
+  const rawPath = resolveRoutePath(originalPath);
   const headers = req.headers || {};
   let streamWasOpened = false;
 
@@ -911,8 +940,9 @@ async function handleIncomingRequest(req: IncomingGatewayRequest): Promise<void>
         ...health,
         status: 'ok',
         service: 'WorkBuddy Mobile Local Gateway',
-        version: '1.3.1',
+        version: '1.3.2',
         port: status?.port ?? DEFAULT_GATEWAY_PORT,
+        custom_path: getCachedGatewayPath(),
         total_requests: status?.totalRequests ?? 0,
         protocols: ['openai', 'anthropic'],
         tool_calling: true,
@@ -967,7 +997,7 @@ async function handleIncomingRequest(req: IncomingGatewayRequest): Promise<void>
       req.requestId,
       404,
       openAiError(
-        `不支持的接口路径：${method} ${rawPath}（支持 /api/healthz、/v1/models、/v1/chat/completions、/v1/messages）`,
+        `不支持的接口路径：${method} ${originalPath}（支持 /api/healthz、/v1/models、/v1/chat/completions、/v1/messages）`,
         'invalid_request_error',
         'not_found',
       ),
@@ -1068,6 +1098,7 @@ export async function startLocalGateway(port: number, hostHint = '127.0.0.1'): P
     };
   }
   ensureGatewayListener();
+  await getSavedGatewayPath().catch(() => {});
   try {
     const st = await nativeMod.startServer(port, hostHint);
     return {
